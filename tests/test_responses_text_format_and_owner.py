@@ -26,7 +26,12 @@ class _S:
 
 class _R:
     def __init__(self, s): self._s = s
-    async def acquire(self, sid): return self._s
+    async def acquire(self, sid):
+        # real ChatSession always has session_id; keep the fake consistent.
+        # §5 stores this in ResponseStore so previous_response_id can
+        # continue the exact same ChatSession.
+        self._s.session_id = sid or "auto-session"
+        return self._s
 
 
 def _client(texts):

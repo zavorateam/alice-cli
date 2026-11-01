@@ -231,6 +231,11 @@ class ChatSession:
         self._lock = asyncio.Lock()
         self._current_req_id: Optional[str] = None
         self._active = 0
+        # §6: сессия создана без явного X-Alice-Session-ID и должна
+        # освобождаться после завершения породившего её HTTP-запроса.
+        # SessionRegistry.acquire() выставляет флаг; getattr-дефолт
+        # страхует прямые ChatSession(sid, mgr) в тестах.
+        self._ephemeral_owner: bool = False
 
     async def ensure_dialog(self, agent_id: str = "pro") -> str:
         async with self._lock:
@@ -261,6 +266,22 @@ class ChatSession:
         finally:
             self._active = 0
             self._current_req_id = None
+
+    async def release_if_ephemeral(self) -> None:
+        """§6: освободить одноразовую сессию после завершения запроса.
+
+        No-op для стабильных сессий (X-Alice-Session-ID) и для активной
+        сессии (другой запрос держит её, или SessionConflictError выше).
+        Удаляет dialog_id на стороне Алисы через close(delete_dialog=True).
+        """
+        if not getattr(self, "_ephemeral_owner", False):
+            return
+        if getattr(self, "_active", 0) > 0:
+            return
+        try:
+            await self.close(delete_dialog=True)
+        except Exception:
+            pass
 
     async def cancel_current(self) -> None:
         req_id = self._current_req_id
@@ -386,9 +407,38 @@ class SessionRegistry:
                     f"all sessions are active, retry later"
                 )
             mgr = await self._factory()
-            self._sessions[sid] = ChatSession(sid, mgr)
+            chat = ChatSession(sid, mgr)
+            # §6: одноразовая сессия — запрос пришёл без X-Alice-Session-ID.
+            # Флаг ставим только при создании; существующие сессии сохраняют
+            # свою идентичность (явный sid не может стать ephemeral задним числом).
+            chat._ephemeral_owner = (session_id is None)
+            self._sessions[sid] = chat
             self._last_used[sid] = _time.time()
             return self._sessions[sid]
+
+    async def release_session(self, sid: str, delete_dialog: bool = True) -> bool:
+        """§6: удалить сессию из реестра и освободить её ресурсы.
+
+        Возвращает True, если сессия была найдена и удалена; False — если
+        её нет или она активна (держится другим запросом; тогда удалять
+        нельзя, следующий acquire вернёт ту же ChatSession).
+
+        Блокировка берётся только на dict-операции; close() (сетевое
+        удаление dialog_id на стороне Алисы) идёт вне lock.
+        """
+        async with self._lock:
+            chat = self._sessions.get(sid)
+            if chat is None:
+                return False
+            if getattr(chat, "_active", 0) > 0:
+                return False
+            self._sessions.pop(sid, None)
+            self._last_used.pop(sid, None)
+        try:
+            await chat.close(delete_dialog=delete_dialog)
+        except Exception:
+            pass
+        return True
 
     async def close(self):
         async with self._lock:

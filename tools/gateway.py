@@ -87,6 +87,22 @@ class ResponseStore:
         self._data.move_to_end(response_id)
         return entry
 
+    def has_session(self, session_id: Optional[str]) -> bool:
+        """§6: есть ли хоть один живой Response, ссылающийся на эту сессию.
+
+        Используется для решения «освобождать ли ephemeral ChatSession»
+        после запроса: пока на сессию ссылается сохранённый Response
+        (store=true), удалять её нельзя — previous_response_id должен
+        продолжить именно её.
+        """
+        if not session_id:
+            return False
+        self._expire()
+        for v in self._data.values():
+            if v.get("session_id") == session_id:
+                return True
+        return False
+
     def __len__(self) -> int:
         return len(self._data)
 
@@ -96,7 +112,7 @@ class ModelState:
     model_id: str
     agent_id: str
     requested_mode: str
-    status: str = "implemented"
+    status: str = "available"
     effective_mode: Optional[str] = None
     effective_preset: Optional[str] = None
     last_checked: Optional[float] = None
@@ -314,30 +330,60 @@ def _flatten_messages(messages: List[dict]) -> str:
         role = m.get("role", "user")
         content = m.get("content") or ""
         if isinstance(content, list):
-            content = " ".join(c.get("text", "") for c in content if c.get("type") == "text")
+            content = " ".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+
         if role in ("system", "developer"):
-            parts.append(f"[{role}] {content}")
+            parts.append(f"<system_instructions>\n{content}\n</system_instructions>")
         elif role == "assistant":
             tool_calls = m.get("tool_calls") or []
             if tool_calls:
                 text_part = content.strip() if content else ""
                 if text_part:
-                    parts.append(f"[assistant] {text_part}")
+                    parts.append(f"<assistant>\n{text_part}\n</assistant>")
                 for tc in tool_calls:
                     fn = tc.get("function") or {}
                     name = fn.get("name", "")
-                    args = fn.get("arguments", "")
-                    cid = tc.get("id", "")
-                    parts.append(f"[tool_call id={cid} name={name}] {args}")
+                    args_str = fn.get("arguments", "{}")
+                    # Приводим к формату, который понимает Алиса
+                    parts.append(f'<tool_call>{{"tool": "{name}", "args": {args_str}}}</tool_call>')
             else:
-                parts.append(f"[assistant] {content}")
+                parts.append(f"<assistant>\n{content}\n</assistant>")
         elif role == "tool":
             cid = m.get("tool_call_id") or ""
             name = m.get("name") or ""
-            parts.append(f"[tool_result id={cid} name={name}] {content}")
-        else:
-            parts.append(str(content))
+            parts.append(f"<tool_result id={cid} name={name}>\n{content}\n</tool_result>")
+        else: # user
+            if "Current runtime context" in str(content) or "Time sampled while" in str(content):
+                # Контекст DSH оборачиваем в специальный тег
+                parts.append(f"<runtime_context>\n{content}\n</runtime_context>")
+            else:
+                parts.append(f"<user_query>\n{content}\n</user_query>")
     return "\n\n".join(parts).strip()
+
+
+def _inject_tool_instructions_str(tools):
+    lines = ["<available_tools>"]
+    for t in tools:
+        fn = t.get("function") or {}
+        name = fn.get("name", "")
+        if not name:
+            continue
+        desc = (fn.get("description") or "").strip().replace("\n", " ")
+        params = fn.get("parameters") or {"type": "object", "properties": {}}
+        lines.append(f"- {name}: {desc}")
+        try:
+            lines.append("  schema: " + json.dumps(params, ensure_ascii=False))
+        except Exception:
+            lines.append("  schema: <unserializable>")
+    lines.append("</available_tools>")
+    lines.append("")
+    lines.append("ПРАВИЛА ВЫЗОВА ИНСТРУМЕНТОВ:")
+    lines.append("1. Твои встроенные инструменты (поиск Яндекса, карты и т.д.) ОТКЛЮЧЕНЫ. Используй ТОЛЬКО инструменты из списка выше.")
+    lines.append("2. Если тебе нужно выполнить действие, верни ТОЛЬКО JSON-объект в теге <tool_call>, без какого-либо другого текста до или после:")
+    lines.append('<tool_call>{"tool": "имя_инструмента", "args": {"параметр": "значение"}}</tool_call>')
+    lines.append("3. НЕ пиши markdown-код вокруг тега <tool_call>.")
+    lines.append("4. Если ты хочешь ответить пользователю, пиши обычный текст БЕЗ тега <tool_call>.")
+    return "\n".join(lines)
 
 
 def _inject_tool_instructions(prompt: str, tools: List[dict], tool_choice: str) -> str:
@@ -586,6 +632,76 @@ def _validate_response_format(rf) -> tuple:
                           "type": "invalid_request_error"}}
 
 
+def _json_schema_from_rf(rf):
+    """Extract strict JSON Schema from normalized response_format, or None.
+
+    Only returns schema when `strict: true`. Non-strict json_schema is treated
+    as instruction-only (same as current behavior before §4).
+    """
+    if not isinstance(rf, dict):
+        return None
+    if rf.get("type") != "json_schema":
+        return None
+    js = rf.get("json_schema") or {}
+    if not js.get("strict"):
+        return None
+    schema = js.get("schema")
+    return schema if isinstance(schema, dict) else None
+
+
+def _validate_structured_output(text, schema):
+    """Returns (text_or_None, err_or_None)."""
+    if not text or not text.strip():
+        return None, "empty response"
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as e:
+        return None, f"invalid JSON: {e.msg} at pos {e.pos}"
+    if not _jsonschema_available():
+        return text, None
+    try:
+        import jsonschema as _js
+        _js.validate(instance=parsed, schema=schema)
+    except Exception as e:
+        import jsonschema as _js
+        if isinstance(e, _js.ValidationError):
+            path_str = "/".join(str(p) for p in e.absolute_path) or "(root)"
+            return None, f"schema violation at {path_str}: {e.message}"
+        if isinstance(e, _js.SchemaError):
+            return None, f"invalid JSON Schema: {e.message}"
+        return None, f"validation error: {e}"
+    return text, None
+
+
+def _validate_json_syntax(text):
+    """For json_object mode: syntactic validity only, no schema."""
+    if not text or not text.strip():
+        return None, "empty response"
+    try:
+        json.loads(text)
+    except json.JSONDecodeError as e:
+        return None, f"invalid JSON: {e.msg} at pos {e.pos}"
+    return text, None
+
+
+def _structured_output_validator(rf):
+    """Return callable(text)->(ok_text, err) for this rf mode, or None.
+
+    - json_object: syntax check only
+    - json_schema with strict=true: full schema validation
+    - json_schema with strict=false: no validation (prompt-only)
+    - text / None / unknown: no validation
+    """
+    if not isinstance(rf, dict):
+        return None
+    if rf.get("type") == "json_object":
+        return _validate_json_syntax
+    schema = _json_schema_from_rf(rf)
+    if schema is not None:
+        return lambda text: _validate_structured_output(text, schema)
+    return None
+
+
 async def _run_alice_stream(session, prompt, agent_id, tools, tool_choice,
                               catalog, model):
     """Генератор: отдаёт события по мере поступления turn-ов от Alice.
@@ -600,31 +716,52 @@ async def _run_alice_stream(session, prompt, agent_id, tools, tool_choice,
     sent_len = 0
     tool_calls = []
     last = None
-    async for turn in session.send_message(prompt, agent_id=agent_id):
-        if getattr(turn, "error", None):
-            raise RuntimeError(turn.error)
-        last = turn
-        full = turn.text or ""
-        if len(full) > sent_len:
-            new_text = full[sent_len:]
-            sent_len = len(full)
-            yield {"kind": "text_delta", "text": new_text}
-        if getattr(turn, "is_finished", False):
-            full_text = turn.text or ""
-            if tools:
-                tool_calls = _extract_tool_calls(full_text, tools, tool_choice)
-            eff = getattr(turn, "effective", None)
-            if eff is not None and getattr(eff, "effective_mode", None):
-                catalog.mark_available(
-                    model,
-                    effective_mode=eff.effective_mode,
-                    effective_preset=eff.effective_preset,
-                    trial_left=eff.trial_left,
-                    trial_limit=eff.trial_limit,
-                )
-            yield {"kind": "finished", "full_text": full_text,
-                   "tool_calls": tool_calls, "last_turn": turn}
-            return
+    _iter = session.send_message(prompt, agent_id=agent_id)
+    # Defensive: некоторые ChatSession-совместимые фейки — `async def`
+    # без `yield`, то есть возвращают корутину, а не async-итератор.
+    # `async for` по корутине бросает TypeError и маскирует реальное
+    # исключение (например SessionConflictError). Await — пробрасывает
+    # настоящее исключение с правильной классификацией.
+    if asyncio.iscoroutine(_iter):
+        await _iter  # пробросит реальное исключение, если оно есть
+        raise RuntimeError(
+            "session.send_message returned a coroutine, not an async "
+            "iterator; did you forget 'yield' in the fake?"
+        )
+    try:
+        async for turn in _iter:
+            if getattr(turn, "error", None):
+                raise RuntimeError(turn.error)
+            last = turn
+            full = turn.text or ""
+            if len(full) > sent_len:
+                new_text = full[sent_len:]
+                sent_len = len(full)
+                yield {"kind": "text_delta", "text": new_text}
+            if getattr(turn, "is_finished", False):
+                full_text = turn.text or ""
+                if tools:
+                    tool_calls = _extract_tool_calls(full_text, tools, tool_choice)
+                eff = getattr(turn, "effective", None)
+                if eff is not None and getattr(eff, "effective_mode", None):
+                    catalog.mark_available(
+                        model,
+                        effective_mode=eff.effective_mode,
+                        effective_preset=eff.effective_preset,
+                        trial_left=eff.trial_left,
+                        trial_limit=eff.trial_limit,
+                    )
+                yield {"kind": "finished", "full_text": full_text,
+                       "tool_calls": tool_calls, "last_turn": turn}
+                return
+    finally:
+        # §6: закрыть _iter, чтобы ChatSession.finally выполнился и
+        # _active вернулся в 0. Без этого Responses stream не освобождает
+        # ephemeral-сессию при early-return после is_finished.
+        try:
+            await _iter.aclose()
+        except Exception:
+            pass
 
 
 class _ToolMarkerFilter:
@@ -871,6 +1008,58 @@ def _format_responses_output(text: str, tool_calls: list, tools_in: list) -> lis
     return out
 
 
+async def _release_ephemeral_chat_session(session, session_registry,
+                                          response_store,
+                                          *, keep_for_store: bool) -> None:
+    """§6: освободить одноразовую ChatSession после завершения запроса.
+
+    No-op в трёх случаях:
+      - сессия стабильная (X-Alice-Session-ID, _ephemeral_owner=False);
+      - сессия всё ещё активна (_active > 0) — например, другой параллельный
+        запрос её держит или случился SessionConflictError;
+      - keep_for_store=True и на сессию ссылается сохранённый Response
+        (previous_response_id должен её найти).
+
+    Для реального SessionRegistry вызывается release_session(sid), который
+    удаляет сессию из реестра и закрывает dialog_id. Если реестр — фейк без
+    release_session (используется в существующих тестах), fallback на
+    session.release_if_ephemeral(): закрывает dialog, но не трогает реестр.
+    """
+    if not getattr(session, "_ephemeral_owner", False):
+        return
+    if getattr(session, "_active", 0) > 0:
+        return
+    try:
+        if keep_for_store and response_store.has_session(session.session_id):
+            return
+        release = getattr(session_registry, "release_session", None)
+        if callable(release):
+            await release(session.session_id)
+        else:
+            await session.release_if_ephemeral()
+    except Exception:
+        pass
+
+
+def _is_session_conflict(exc: BaseException) -> bool:
+    """Detect SessionConflictError robustly across module reload.
+
+    Tests in test_phase_b*_extraction pop tools.* from sys.modules and
+    re-import them, creating a *new* SessionConflictError class object.
+    tools.gateway keeps the class reference it saw at import time, so plain
+    isinstance(exc, SessionConflictError) would miss the reloaded exception
+    and misclassify it as a generic upstream_error. Match by class name and
+    module path as a fallback.
+    """
+    if isinstance(exc, SessionConflictError):
+        return True
+    cls = type(exc)
+    return (
+        cls.__name__ == "SessionConflictError"
+        and getattr(cls, "__module__", "") == "tools.manager"
+    )
+
+
 def _check_api_key(request):
     """Возвращает JSONResponse(401) или None.
 
@@ -902,6 +1091,128 @@ def _check_api_key(request):
     return None
 
 
+class _ResponseEventStream:
+    """Единый источник sequence_number и структуры Response.
+
+    Не дублирует сборку response в success/failed/completed-ветках.
+    sequence_number 0-based, монотонный на один стрим.
+    """
+
+    def __init__(self, response_id: str, model: str, created_at: int):
+        self._seq = 0
+        self.response_id = response_id
+        self.model = model
+        self.created_at = created_at
+        self.output_items: list = []
+
+    def _next_seq(self) -> int:
+        n = self._seq
+        self._seq += 1
+        return n
+
+    def _base(self, status: str) -> dict:
+        return {
+            "id": self.response_id,
+            "object": "response",
+            "created_at": self.created_at,
+            "status": status,
+            "model": self.model,
+        }
+
+    def _full(self, status: str, *, error=None, incomplete_details=None) -> dict:
+        r = self._base(status)
+        r["output"] = list(self.output_items)
+        r["error"] = error
+        r["incomplete_details"] = incomplete_details
+        r["usage"] = None
+        return r
+
+    def created(self) -> dict:
+        return {
+            "type": "response.created",
+            "sequence_number": self._next_seq(),
+            "response": self._base("in_progress"),
+        }
+
+    def output_item_added(self, output_index: int, item: dict) -> dict:
+        return {
+            "type": "response.output_item.added",
+            "sequence_number": self._next_seq(),
+            "response_id": self.response_id,
+            "output_index": output_index,
+            "item": item,
+        }
+
+    def content_part_added(self, item_id, output_index, content_index, part):
+        return {
+            "type": "response.content_part.added",
+            "sequence_number": self._next_seq(),
+            "response_id": self.response_id,
+            "item_id": item_id,
+            "output_index": output_index,
+            "content_index": content_index,
+            "part": part,
+        }
+
+    def output_text_delta(self, item_id, output_index, content_index, delta):
+        return {
+            "type": "response.output_text.delta",
+            "sequence_number": self._next_seq(),
+            "response_id": self.response_id,
+            "item_id": item_id,
+            "output_index": output_index,
+            "content_index": content_index,
+            "delta": delta,
+        }
+
+    def output_text_done(self, item_id, output_index, content_index, text):
+        return {
+            "type": "response.output_text.done",
+            "sequence_number": self._next_seq(),
+            "response_id": self.response_id,
+            "item_id": item_id,
+            "output_index": output_index,
+            "content_index": content_index,
+            "text": text,
+        }
+
+    def function_call_arguments_done(self, item_id, output_index, call_id, name, arguments):
+        return {
+            "type": "response.function_call_arguments.done",
+            "sequence_number": self._next_seq(),
+            "response_id": self.response_id,
+            "item_id": item_id,
+            "output_index": output_index,
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+        }
+
+    def output_item_done(self, output_index, item):
+        self.output_items.append(item)
+        return {
+            "type": "response.output_item.done",
+            "sequence_number": self._next_seq(),
+            "response_id": self.response_id,
+            "output_index": output_index,
+            "item": item,
+        }
+
+    def completed(self) -> dict:
+        return {
+            "type": "response.completed",
+            "sequence_number": self._next_seq(),
+            "response": self._full("completed"),
+        }
+
+    def failed(self, code: str, message: str) -> dict:
+        return {
+            "type": "response.failed",
+            "sequence_number": self._next_seq(),
+            "response": self._full("failed", error={"code": code, "message": message}),
+        }
+
+
 def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
     """Регистрирует /v1/* на FastAPI-приложение.
 
@@ -915,7 +1226,8 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
 
     @app.middleware("http")
     async def _v1_auth_middleware(request, call_next):
-        if request.url.path.startswith("/v1/"):
+        path = request.url.path
+        if path.startswith("/v1/") or path == "/chat":
             err = _check_api_key(request)
             if err is not None:
                 return err
@@ -985,12 +1297,12 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 )
             include_usage = bool(stream_options.get("include_usage", False))
         elif stream_options:
-            # stream_options не имеет смысла без stream
             return JSONResponse(
                 {"error": {"message": "stream_options only allowed when stream=true",
                            "type": "invalid_request_error"}},
                 status_code=400,
             )
+        
         session_id = request.headers.get("X-Alice-Session-ID") or (body.get("metadata") or {}).get("session_id")
 
         if not model or not messages:
@@ -998,28 +1310,21 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 {"error": {"message": "model and messages are required", "type": "invalid_request_error"}},
                 status_code=400,
             )
+        
         state = catalog.get_state(model)
         if state is None:
             return JSONResponse(
                 {"error": {"message": f"model {model!r} not found", "type": "invalid_request_error"}},
                 status_code=404,
             )
-        # Контракт: implemented/unknown ещё не подтверждены и не публикуются
-        # в /v1/models — значит, и в chat их использовать нельзя.
-        # available и degraded (Pro→Base) разрешены; degraded явно, но не притворяемся Pro.
-        if state.status in ("implemented", "unknown"):
-            return JSONResponse(
-                {"error": {"message": f"model {model!r} has not been verified yet; "
-                                       f"call /v1/models/diagnostics or wait for warm_up",
-                           "type": "model_not_verified"}},
-                status_code=503,
-            )
+        
         if state.status == "unavailable":
             return JSONResponse(
                 {"error": {"message": f"model {model!r} is currently unavailable: {state.reason}",
                            "type": "model_unavailable"}},
                 status_code=503,
             )
+            
         _VALID_TOOL_CHOICES = {"auto", "none", "required"}
         if isinstance(tool_choice, str) and tool_choice not in _VALID_TOOL_CHOICES:
             return JSONResponse(
@@ -1028,21 +1333,16 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                            "type": "invalid_request_error"}},
                 status_code=400,
             )
+            
         parallel_tool_calls = body.get("parallel_tool_calls")
         if tool_choice == "none":
             tools = []
-        # Валидация tools + tool_choice (только если tools не пустые после none)
+            
         err = _validate_tool_request(tools, tool_choice, parallel_tool_calls)
         if err is not None:
             return JSONResponse(err, status_code=400)
 
-        prompt = _flatten_messages(messages)
-        if tools:
-            prompt = _inject_tool_instructions(prompt, tools, tool_choice)
-        completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-        created = int(time.time())
-        agent_id = state.agent_id
-
+        # --- ИНИЦИАЛИЗАЦИЯ СЕССИИ (ПЕРЕМЕЩЕНО НАВЕРХ) ---
         try:
             session = await session_registry.acquire(session_id)
         except Exception as e:
@@ -1050,6 +1350,43 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 {"error": {"message": str(e), "type": "server_error"}},
                 status_code=500,
             )
+        
+        # Проверяем, прислал ли DSH новый CONTEXT
+        has_context = any(m.get("role") == "user" and "Current runtime context" in str(m.get("content", "")) for m in messages)
+        if has_context and session.dialog_id:
+            try:
+                await session.close(delete_dialog=True)
+            except Exception:
+                pass
+            session.dialog_id = None
+        
+        is_new_chat = (session.dialog_id is None)
+
+        # --- ФОРМИРОВАНИЕ ПРОМПТА ---
+        # Если это новый чат, добавляем жесткую инструкцию, чтобы Алиса поняла, где она находится
+        if is_new_chat:
+            messages = [
+                {"role": "system", "content": "ВНИМАНИЕ: Ты работаешь внутри терминальной среды DeepSeek Harness (DSH). Твои встроенные инструменты (карты, еда, погода) ОТКЛЮЧЕНЫ. Ты — AI-агент. Выполняй только то, что написано в системных инструкциях ниже, и используй только доступные инструменты."}
+            ] + messages
+
+        prompt = _flatten_messages(messages)
+        
+        rf_raw = body.get("response_format")
+        rf_suffix, rf_err = _validate_response_format(rf_raw)
+        if rf_err is not None:
+            return JSONResponse(rf_err, status_code=400)
+        if rf_suffix:
+            prompt += rf_suffix
+            
+        if tools:
+            prompt = _inject_tool_instructions(prompt, tools, tool_choice)
+            
+        completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        agent_id = state.agent_id
+        _chat_structured_validator = _structured_output_validator(
+            body.get("response_format")
+        )
 
         if not stream:
             last = None
@@ -1071,6 +1408,7 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                     {"error": {"message": str(e), "type": "server_error"}},
                     status_code=500,
                 )
+            
             text = last.text if last else ""
             eff = getattr(last, "effective", None) if last else None
             if eff is not None and getattr(eff, "effective_mode", None):
@@ -1081,6 +1419,7 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                     trial_left=eff.trial_left,
                     trial_limit=eff.trial_limit,
                 )
+                
             tool_calls = _extract_tool_calls(text, tools, tool_choice)
 
             _forced = _forced_function_name(tool_choice)
@@ -1096,7 +1435,6 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                         status_code=422,
                     )
 
-            # chat non-stream: args validation + retry
             if tool_calls and tools:
                 valid, invalid = _validate_tool_calls_args(tool_calls, tools)
                 if invalid:
@@ -1136,9 +1474,6 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 else:
                     tool_calls = valid
 
-            # tool_choice=required: bounded retry (1 повторная попытка)
-            # если модель не вызвала инструмент. Это НЕ гарантия модели, но
-            # контракт OpenAI-клиента требует tool_calls при required.
             if tool_choice == "required" and not tool_calls:
                 retry_prompt = (
                     prompt + "\n\n[RETRY: обязательно вызови ровно один инструмент "
@@ -1180,20 +1515,55 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                     status_code=400,
                 )
 
+            structured_validator = _structured_output_validator(rf_raw)
+            if structured_validator is not None and not tool_calls:
+                _ok, _verr = structured_validator(text)
+                if _verr is not None:
+                    _retry_prompt = (
+                        prompt
+                        + f"\n\n[RETRY: previous output failed validation: {_verr}. "
+                          f"Re-emit ONLY valid JSON matching the requested format.]"
+                    )
+                    _last2 = None
+                    try:
+                        async for _t2 in session.send_message(_retry_prompt, agent_id=agent_id):
+                            if getattr(_t2, "error", None):
+                                break
+                            _last2 = _t2
+                    except Exception:
+                        pass
+                    if _last2 is not None:
+                        text = _last2.text or ""
+                        _ok2, _verr2 = structured_validator(text)
+                        if _verr2 is not None:
+                            return JSONResponse(
+                                {"error": {"message": f"structured output invalid after retry: {_verr2}",
+                                           "type": "structured_output_invalid"}},
+                                status_code=422,
+                            )
+                    else:
+                        return JSONResponse(
+                            {"error": {"message": f"structured output invalid: {_verr}",
+                                       "type": "structured_output_invalid"}},
+                            status_code=422,
+                        )
+
             message: Dict[str, Any] = {"role": "assistant", "content": None if tool_calls else text}
             finish_reason = "tool_calls" if tool_calls else "stop"
             if tool_calls:
                 message["tool_calls"] = tool_calls
-            return JSONResponse({
+            _resp = JSONResponse({
                 "id": completion_id,
                 "object": "chat.completion",
                 "created": created,
                 "model": model,
                 "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
-                # У Алисы нет token counting. null — честно; фиктивное число
-                # хуже, чем отсутствие. OpenAI SDK принимает usage=None.
                 "usage": None,
             })
+            await _release_ephemeral_chat_session(
+                session, session_registry, response_store, keep_for_store=False
+            )
+            return _resp
 
         async def streamer():
             yield _sse({
@@ -1203,10 +1573,19 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 "model": model,
                 "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
             })
+            try:
+                async for _chunk in _stream_chat_body():
+                    yield _chunk
+            finally:
+                try:
+                    await _release_ephemeral_chat_session(
+                        session, session_registry, response_store, keep_for_store=False
+                    )
+                except Exception:
+                    pass
+
+        async def _stream_chat_body():
             sent = 0
-            # Когда клиент передал tools, финальный текст может содержать
-            # <tool_call>...</tool_call>. В этом случае контент не стримим по кускам,
-            # а ждём is_finished и отдаём delta.tool_calls + finish_reason="tool_calls".
             buffering_for_tools = bool(tools)
             try:
                 _agen = session.send_message(prompt, agent_id=agent_id)
@@ -1220,9 +1599,17 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": model,
-                        "error": {"message": str(_e), "type": "session_conflict"},
+                        "error": {"message": str(_e), "type": "session_conflict", "code": "session_conflict"},
                     })
-                    yield "data: [DONE]\n\n"
+                    return
+                except Exception as _e:
+                    yield _sse({
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "error": {"message": str(_e), "type": "upstream_error", "code": "upstream_error"},
+                    })
                     return
 
                 async def _chain(first, agen):
@@ -1237,47 +1624,38 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": model,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "error": {"message": str(turn.error), "type": "upstream_error", "code": "upstream_error"},
                         })
-                        yield "data: [DONE]\n\n"
                         return
+                        
                     if buffering_for_tools:
-                        # ждём is_finished, ничего не стримим
                         if getattr(turn, "is_finished", False):
                             full_text = turn.text or ""
                             tool_calls = _extract_tool_calls(full_text, tools, tool_choice)
                             if parallel_tool_calls is False and len(tool_calls) > 1:
-                                # OpenAI-контракт: при parallel_tool_calls=false
-                                # возвращать >1 вызов нельзя. Поток уже начат — SSE error.
                                 yield _sse({
                                     "id": completion_id,
                                     "object": "chat.completion.chunk",
                                     "created": created,
                                     "model": model,
                                     "error": {
-                                        "message": "parallel_tool_calls=false but model "
-                                                   "returned multiple tool calls",
+                                        "message": "parallel_tool_calls=false but model returned multiple tool calls",
                                         "type": "parallel_tool_calls_not_supported",
                                     },
                                 })
                                 yield "data: [DONE]\n\n"
                                 return
 
-                            # chat stream: args validation (без retry — SSE уже стартовал)
                             if tool_calls and tools:
                                 _valid, _invalid = _validate_tool_calls_args(tool_calls, tools)
                                 if _invalid:
-                                    _err = "; ".join(f"{c['function']['name']}: {e}"
-                                                     for c, e in _invalid)
+                                    _err = "; ".join(f"{c['function']['name']}: {e}" for c, e in _invalid)
                                     yield _sse({
                                         "id": completion_id,
                                         "object": "chat.completion.chunk",
                                         "created": created,
                                         "model": model,
-                                        "error": {
-                                            "message": f"tool args invalid: {_err}",
-                                            "type": "tool_arguments_invalid",
-                                        },
+                                        "error": {"message": f"tool args invalid: {_err}", "type": "tool_arguments_invalid"},
                                     })
                                     yield "data: [DONE]\n\n"
                                     return
@@ -1289,77 +1667,50 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                                     "object": "chat.completion.chunk",
                                     "created": created,
                                     "model": model,
-                                    "error": {
-                                        "message": "model did not produce a tool call "
-                                                   "despite tool_choice='required'",
-                                        "type": "tool_choice_required_no_call",
-                                    },
+                                    "error": {"message": "model did not produce a tool call despite tool_choice='required'", "type": "tool_choice_required_no_call"},
                                 })
                                 yield "data: [DONE]\n\n"
                                 return
 
                             _forced = _forced_function_name(tool_choice)
                             if _forced:
-                                wrong = [c["function"]["name"] for c in tool_calls
-                                         if c["function"]["name"] != _forced]
+                                wrong = [c["function"]["name"] for c in tool_calls if c["function"]["name"] != _forced]
                                 if not tool_calls or wrong:
                                     yield _sse({
                                         "id": completion_id,
                                         "object": "chat.completion.chunk",
                                         "created": created,
                                         "model": model,
-                                        "error": {
-                                            "message": f"tool_choice required function "
-                                                       f"{_forced!r} but model produced "
-                                                       f"{'no call' if not tool_calls else wrong}",
-                                            "type": "tool_choice_violated",
-                                        },
+                                        "error": {"message": f"tool_choice required function {_forced!r} but model produced {'no call' if not tool_calls else wrong}", "type": "tool_choice_violated"},
                                     })
                                     yield "data: [DONE]\n\n"
                                     return
 
                             if tool_calls:
-                                # Убираем маркеры из видимого контента — они не должны
-                                # утечь как обычный текст при finish_reason="tool_calls".
                                 import re as _re
-                                clean_text = _re.sub(
-                                    r"<tool_call>\s*\{.*?\}\s*</tool_call>",
-                                    "", full_text, flags=_re.DOTALL,
-                                ).strip()
+                                clean_text = _re.sub(r"<tool_call>\s*\{.*?\}\s*</tool_call>", "", full_text, flags=_re.DOTALL).strip()
                                 if clean_text:
                                     yield _sse({
                                         "id": completion_id,
                                         "object": "chat.completion.chunk",
                                         "created": created,
                                         "model": model,
-                                        "choices": [{"index": 0,
-                                                     "delta": {"content": clean_text},
-                                                     "finish_reason": None}],
+                                        "choices": [{"index": 0, "delta": {"content": clean_text}, "finish_reason": None}],
                                     })
-                                delta_calls = []
-                                for i, tc in enumerate(tool_calls):
-                                    delta_calls.append({
-                                        "index": i,
-                                        "id": tc["id"],
-                                        "type": tc["type"],
-                                        "function": tc["function"],
-                                    })
+                                delta_calls = [{"index": i, "id": tc["id"], "type": tc["type"], "function": tc["function"]} for i, tc in enumerate(tool_calls)]
                                 yield _sse({
                                     "id": completion_id,
                                     "object": "chat.completion.chunk",
                                     "created": created,
                                     "model": model,
-                                    "choices": [{"index": 0,
-                                                 "delta": {"tool_calls": delta_calls},
-                                                 "finish_reason": None}],
+                                    "choices": [{"index": 0, "delta": {"tool_calls": delta_calls}, "finish_reason": None}],
                                 })
                                 yield _sse({
                                     "id": completion_id,
                                     "object": "chat.completion.chunk",
                                     "created": created,
                                     "model": model,
-                                    "choices": [{"index": 0, "delta": {},
-                                                 "finish_reason": "tool_calls"}],
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
                                 })
                                 if include_usage:
                                     yield _sse({
@@ -1371,29 +1722,78 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                                         "usage": None,
                                     })
                             else:
+                                if _chat_structured_validator is not None:
+                                    _ok, _verr = _chat_structured_validator(full_text)
+                                    if not _ok:
+                                        yield _sse({
+                                            "id": completion_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": model,
+                                            "error": {"message": f"structured output invalid: {_verr}", "type": "structured_output_invalid", "code": "structured_output_invalid"},
+                                        })
+                                        return
                                 if full_text:
                                     yield _sse({
                                         "id": completion_id,
                                         "object": "chat.completion.chunk",
                                         "created": created,
                                         "model": model,
-                                        "choices": [{"index": 0,
-                                                     "delta": {"content": full_text},
-                                                     "finish_reason": None}],
+                                        "choices": [{"index": 0, "delta": {"content": full_text}, "finish_reason": None}],
                                     })
                                 yield _sse({
                                     "id": completion_id,
                                     "object": "chat.completion.chunk",
                                     "created": created,
                                     "model": model,
-                                    "choices": [{"index": 0, "delta": {},
-                                                 "finish_reason": "stop"}],
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                                 })
                             yield "data: [DONE]\n\n"
                             return
                         continue
 
-                    # Обычный streaming (без tools)
+                    if _chat_structured_validator is not None:
+                        sent = len(turn.text)
+                        if getattr(turn, "is_finished", False):
+                            _full = turn.text or ""
+                            _ok, _verr = _chat_structured_validator(_full)
+                            if not _ok:
+                                yield _sse({
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model,
+                                    "error": {"message": f"structured output invalid: {_verr}", "type": "structured_output_invalid", "code": "structured_output_invalid"},
+                                })
+                                return
+                            if _full:
+                                yield _sse({
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model,
+                                    "choices": [{"index": 0, "delta": {"content": _full}, "finish_reason": None}],
+                                })
+                            yield _sse({
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            })
+                            if include_usage:
+                                yield _sse({
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model,
+                                    "choices": [],
+                                    "usage": None,
+                                })
+                            yield "data: [DONE]\n\n"
+                            return
+                        continue
+                        
                     new = turn.text[sent:]
                     sent = len(turn.text)
                     if new:
@@ -1426,6 +1826,15 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
             except asyncio.CancelledError:
                 await session.cancel_current()
                 raise
+            except Exception as _e:
+                yield _sse({
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "error": {"message": str(_e), "type": "server_error", "code": "server_error"},
+                })
+                return
 
         return StreamingResponse(streamer(), media_type="text/event-stream")
 
@@ -1672,14 +2081,47 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                     tool_calls = valid
 
             clean_text = _clean_tool_markers(text)
+            structured_validator = _structured_output_validator(rf_raw)
+            if structured_validator is not None and not tool_calls:
+                _ok, _verr = structured_validator(clean_text)
+                if _verr is not None:
+                    _retry_prompt = (
+                        prompt
+                        + f"\n\n[RETRY: previous output failed validation: {_verr}. "
+                          f"Re-emit ONLY valid JSON matching the requested format.]"
+                    )
+                    _last2 = None
+                    try:
+                        async for _t2 in session.send_message(_retry_prompt, agent_id=agent_id):
+                            if getattr(_t2, "error", None):
+                                break
+                            _last2 = _t2
+                    except Exception:
+                        pass
+                    if _last2 is not None:
+                        text = _last2.text or ""
+                        clean_text = _clean_tool_markers(text)
+                        _ok2, _verr2 = structured_validator(clean_text)
+                        if _verr2 is not None:
+                            return JSONResponse(
+                                {"error": {"message": f"structured output invalid after retry: {_verr2}",
+                                           "type": "structured_output_invalid"}},
+                                status_code=422,
+                            )
+                    else:
+                        return JSONResponse(
+                            {"error": {"message": f"structured output invalid: {_verr}",
+                                       "type": "structured_output_invalid"}},
+                            status_code=422,
+                        )
             output = _format_responses_output(clean_text, tool_calls, canonical_tools)
             if store_response:
                 try:
                     did = getattr(session, "dialog_id", None)
-                    response_store.put(response_id, did or "", model, session_id)
+                    response_store.put(response_id, did or "", model, session.session_id)
                 except Exception:
                     pass
-            return JSONResponse({
+            _resp = JSONResponse({
                 "id": response_id,
                 "object": "response",
                 "created_at": created_at,
@@ -1693,110 +2135,101 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 "error": None,
                 "incomplete_details": None,
             })
+            # §6: store=True удерживает сессию (previous_response_id должен
+            # её найти); store=False освобождает ephemeral-сессию сразу.
+            await _release_ephemeral_chat_session(
+                session, session_registry, response_store, keep_for_store=store_response
+            )
+            return _resp
 
         # ---------- stream ----------
         async def _event(type_, payload):
             return f"event: {type_}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
+        # §4: streaming structured output policy. Compute once; when None,
+        # the streamer keeps the existing real-time delta behaviour.
+        _stream_structured_validator = _structured_output_validator(rf_raw)
+
         async def streamer():
-            # Real-time streaming + stateful filter.
-            # <tool_call>...</tool_call> не попадает в output_text.delta.
-            # Инвариант: "".join(deltas) == output_text.done.text.
-            yield await _event("response.created", {
-                "type": "response.created",
-                "response": {
-                    "id": response_id,
-                    "object": "response",
-                    "created_at": created_at,
-                    "status": "in_progress",
-                    "model": model,
-                },
-            })
+            try:
+                async for _chunk in _stream_responses_body():
+                    yield _chunk
+            finally:
+                # §6: та же политика, что и в non-stream: store=True держит
+                # сессию, store=False освобождает. finally гарантирует
+                # очистку при отмене и disconnect клиента.
+                try:
+                    await _release_ephemeral_chat_session(
+                        session, session_registry, response_store, keep_for_store=store_response
+                    )
+                except Exception:
+                    pass
+
+        async def _stream_responses_body():
+            seq = _ResponseEventStream(response_id, model, created_at)
+
+            ev = seq.created()
+            yield await _event(ev["type"], ev)
+
             msg_item_id = f"msg_{uuid.uuid4().hex[:20]}"
             msg_started = False
-            output_items = []
             marker_filter = _ToolMarkerFilter()
             emitted_parts = []
 
+            def _emit_added_msg():
+                return seq.output_item_added(0, {
+                    "type": "message",
+                    "id": msg_item_id,
+                    "role": "assistant",
+                    "status": "in_progress",
+                    "content": [],
+                })
+
+            def _emit_part_added():
+                return seq.content_part_added(
+                    msg_item_id, 0, 0,
+                    {"type": "output_text", "text": "", "annotations": []},
+                )
+
+            _ev_stream = _run_alice_stream(
+                session, prompt, agent_id, canonical_tools,
+                tool_choice, catalog, model,
+            )
             try:
-                async for ev in _run_alice_stream(
-                    session, prompt, agent_id, canonical_tools,
-                    tool_choice, catalog, model,
-                ):
-                    if ev["kind"] == "text_delta":
-                        filtered = marker_filter.feed(ev["text"])
+                async for ev_item in _ev_stream:
+                    if ev_item["kind"] == "text_delta":
+                        filtered = marker_filter.feed(ev_item["text"])
                         if not filtered:
+                            continue
+                        if _stream_structured_validator is not None:
+                            # §4 buffered mode: accumulate, no deltas on wire.
+                            emitted_parts.append(filtered)
                             continue
                         if not msg_started:
                             msg_started = True
-                            yield await _event("response.output_item.added", {
-                                "type": "response.output_item.added",
-                                "response_id": response_id,
-                                "output_index": 0,
-                                "item": {
-                                    "type": "message",
-                                    "id": msg_item_id,
-                                    "role": "assistant",
-                                    "status": "in_progress",
-                                    "content": [],
-                                },
-                            })
-                            yield await _event("response.content_part.added", {
-                                "type": "response.content_part.added",
-                                "response_id": response_id,
-                                "item_id": msg_item_id,
-                                "output_index": 0,
-                                "content_index": 0,
-                                "part": {"type": "output_text",
-                                         "text": "", "annotations": []},
-                            })
+                            e = _emit_added_msg()
+                            yield await _event(e["type"], e)
+                            e = _emit_part_added()
+                            yield await _event(e["type"], e)
                         emitted_parts.append(filtered)
-                        yield await _event("response.output_text.delta", {
-                            "type": "response.output_text.delta",
-                            "response_id": response_id,
-                            "item_id": msg_item_id,
-                            "output_index": 0,
-                            "content_index": 0,
-                            "delta": filtered,
-                        })
-                    elif ev["kind"] == "finished":
+                        e = seq.output_text_delta(msg_item_id, 0, 0, filtered)
+                        yield await _event(e["type"], e)
+                    elif ev_item["kind"] == "finished":
                         tail = marker_filter.flush()
                         if tail:
-                            if not msg_started:
-                                msg_started = True
-                                yield await _event("response.output_item.added", {
-                                    "type": "response.output_item.added",
-                                    "response_id": response_id,
-                                    "output_index": 0,
-                                    "item": {
-                                        "type": "message",
-                                        "id": msg_item_id,
-                                        "role": "assistant",
-                                        "status": "in_progress",
-                                        "content": [],
-                                    },
-                                })
-                                yield await _event("response.content_part.added", {
-                                    "type": "response.content_part.added",
-                                    "response_id": response_id,
-                                    "item_id": msg_item_id,
-                                    "output_index": 0,
-                                    "content_index": 0,
-                                    "part": {"type": "output_text",
-                                             "text": "", "annotations": []},
-                                })
                             emitted_parts.append(tail)
-                            yield await _event("response.output_text.delta", {
-                                "type": "response.output_text.delta",
-                                "response_id": response_id,
-                                "item_id": msg_item_id,
-                                "output_index": 0,
-                                "content_index": 0,
-                                "delta": tail,
-                            })
-                        tool_calls = ev["tool_calls"]
+                            if _stream_structured_validator is None:
+                                if not msg_started:
+                                    msg_started = True
+                                    e = _emit_added_msg()
+                                    yield await _event(e["type"], e)
+                                    e = _emit_part_added()
+                                    yield await _event(e["type"], e)
+                                e = seq.output_text_delta(msg_item_id, 0, 0, tail)
+                                yield await _event(e["type"], e)
 
-                        # Schema validation (не потерять — было в предыдущей версии)
+                        tool_calls = ev_item["tool_calls"]
+
                         if tool_calls and canonical_tools:
                             _valid, _invalid = _validate_tool_calls_args(
                                 tool_calls, canonical_tools)
@@ -1804,25 +2237,39 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                                 _err = "; ".join(
                                     f"{c['function']['name']}: {e}"
                                     for c, e in _invalid)
-                                yield await _event("response.failed", {
-                                    "type": "response.failed",
-                                    "response_id": response_id,
-                                    "error": {"type": "tool_arguments_invalid",
-                                              "message": _err},
-                                })
+                                e = seq.failed("tool_arguments_invalid", _err)
+                                yield await _event(e["type"], e)
                                 return
                             tool_calls = _valid
 
+                        # §4 buffered mode: validate accumulated text (when no
+                        # tool_calls) then emit it as one big delta + done.
+                        if _stream_structured_validator is not None:
+                            _buffered_text = "".join(emitted_parts)
+                            if not tool_calls:
+                                _ok, _verr = _stream_structured_validator(
+                                    _buffered_text)
+                                if not _ok:
+                                    e = seq.failed(
+                                        "structured_output_invalid",
+                                        _verr or "structured output did not validate",
+                                    )
+                                    yield await _event(e["type"], e)
+                                    return
+                            if _buffered_text and not msg_started:
+                                msg_started = True
+                                e = _emit_added_msg()
+                                yield await _event(e["type"], e)
+                                e = _emit_part_added()
+                                yield await _event(e["type"], e)
+                                e = seq.output_text_delta(
+                                    msg_item_id, 0, 0, _buffered_text)
+                                yield await _event(e["type"], e)
+
                         cleaned = "".join(emitted_parts)
                         if msg_started:
-                            yield await _event("response.output_text.done", {
-                                "type": "response.output_text.done",
-                                "response_id": response_id,
-                                "item_id": msg_item_id,
-                                "output_index": 0,
-                                "content_index": 0,
-                                "text": cleaned,
-                            })
+                            e = seq.output_text_done(msg_item_id, 0, 0, cleaned)
+                            yield await _event(e["type"], e)
                             msg_item_final = {
                                 "type": "message",
                                 "id": msg_item_id,
@@ -1834,14 +2281,10 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                                     "annotations": [],
                                 }],
                             }
-                            yield await _event("response.output_item.done", {
-                                "type": "response.output_item.done",
-                                "response_id": response_id,
-                                "output_index": 0,
-                                "item": msg_item_final,
-                            })
-                            output_items.append(msg_item_final)
-                        fc_idx = len(output_items)
+                            e = seq.output_item_done(0, msg_item_final)
+                            yield await _event(e["type"], e)
+
+                        fc_idx = len(seq.output_items)
                         for tc in tool_calls:
                             fn = tc.get("function") or {}
                             fc_item = {
@@ -1852,63 +2295,43 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                                 "arguments": fn.get("arguments", "{}"),
                                 "status": "completed",
                             }
-                            yield await _event("response.output_item.added", {
-                                "type": "response.output_item.added",
-                                "response_id": response_id,
-                                "output_index": fc_idx,
-                                "item": fc_item,
-                            })
-                            yield await _event("response.function_call_arguments.done", {
-                                "type": "response.function_call_arguments.done",
-                                "response_id": response_id,
-                                "item_id": fc_item["id"],
-                                "output_index": fc_idx,
-                                "call_id": fc_item["call_id"],
-                                "name": fc_item["name"],
-                                "arguments": fc_item["arguments"],
-                            })
-                            yield await _event("response.output_item.done", {
-                                "type": "response.output_item.done",
-                                "response_id": response_id,
-                                "output_index": fc_idx,
-                                "item": fc_item,
-                            })
-                            output_items.append(fc_item)
+                            e = seq.output_item_added(fc_idx, fc_item)
+                            yield await _event(e["type"], e)
+                            e = seq.function_call_arguments_done(
+                                fc_item["id"], fc_idx, fc_item["call_id"],
+                                fc_item["name"], fc_item["arguments"],
+                            )
+                            yield await _event(e["type"], e)
+                            e = seq.output_item_done(fc_idx, fc_item)
+                            yield await _event(e["type"], e)
                             fc_idx += 1
+
                         if store_response:
                             try:
                                 did = getattr(session, "dialog_id", None)
                                 response_store.put(response_id, did or "",
-                                                   model, session_id)
+                                                   model, session.session_id)
                             except Exception:
                                 pass
-                        yield await _event("response.completed", {
-                            "type": "response.completed",
-                            "response": {
-                                "id": response_id,
-                                "object": "response",
-                                "created_at": created_at,
-                                "status": "completed",
-                                "model": model,
-                                "output": output_items,
-                                "usage": None,
-                            },
-                        })
+                        e = seq.completed()
+                        yield await _event(e["type"], e)
                         return
             except SessionConflictError as e:
-                yield await _event("response.failed", {
-                    "type": "response.failed",
-                    "response_id": response_id,
-                    "error": {"type": "session_conflict", "message": str(e)},
-                })
+                ev_err = seq.failed("session_conflict", str(e))
+                yield await _event(ev_err["type"], ev_err)
                 return
             except Exception as e:
-                yield await _event("response.failed", {
-                    "type": "response.failed",
-                    "response_id": response_id,
-                    "error": {"type": "upstream_error", "message": str(e)},
-                })
+                ev_err = seq.failed("session_conflict" if _is_session_conflict(e) else "upstream_error", str(e))
+                yield await _event(ev_err["type"], ev_err)
                 return
+            finally:
+                # §6: триггерит _run_alice_stream's finally, который
+                # закрывает _iter, который возвращает ChatSession._active
+                # в 0. Без этого release-helper не освобождает ephemeral.
+                try:
+                    await _ev_stream.aclose()
+                except Exception:
+                    pass
 
         return StreamingResponse(streamer(), media_type="text/event-stream")
 

@@ -27,6 +27,10 @@ class _Reg:
     def __init__(self, session):
         self._s = session
     async def acquire(self, sid):
+        # real ChatSession always has session_id; sync the fake to match.
+        # The §5 fix stores this value in ResponseStore so that
+        # previous_response_id can continue the exact same ChatSession.
+        self._s.session_id = sid or "auto-session"
         return self._s
 
 

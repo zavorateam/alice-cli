@@ -78,19 +78,36 @@ logger = logging.getLogger("alice_server")
 def create_curl_http_app(manager: Optional[AliceAgentManager]):
     from fastapi import FastAPI, Request
     from fastapi.responses import PlainTextResponse
+    from tools.gateway import _check_api_key
 
     app = FastAPI(title="Alice HTTP API")
 
     @app.post("/chat")
     async def chat_post(request: Request):
+        # Gateway auth (middleware handles this too; handler checks
+        # as defense-in-depth for standalone create_curl_http_app usage).
+        err = _check_api_key(request)
+        if err is not None:
+            return err
+
         text = (await request.body()).decode("utf-8").strip()
-        auth_header = request.headers.get("Authorization") or request.headers.get("X-Alice-Auth")
+
+        # Разделяем роли заголовков:
+        #   - ALICE_API_KEY задан  -> Authorization: Bearer <key> это gateway-аутентификация,
+        #                             алисовские creds — только X-Alice-Auth
+        #   - ALICE_API_KEY не задан -> Authorization — legacy alice creds (loopback)
+        api_key_set = bool((os.environ.get("ALICE_API_KEY") or "").strip())
+        alice_auth_header = request.headers.get("X-Alice-Auth")
+        if api_key_set:
+            alice_creds_source = alice_auth_header
+        else:
+            alice_creds_source = alice_auth_header or request.headers.get("Authorization")
 
         mgr = manager
         transient_mgr = None
         try:
-            if auth_header:
-                custom_creds = resolve_auth_source(auth_header)
+            if alice_creds_source:
+                custom_creds = resolve_auth_source(alice_creds_source)
                 if not custom_creds:
                     return PlainTextResponse("Auth Error: не удалось разобрать credentials\n", status_code=401)
                 ok, msg = await verify_credentials(custom_creds)
