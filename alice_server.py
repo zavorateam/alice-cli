@@ -92,7 +92,7 @@ def create_curl_http_app(manager: Optional[AliceAgentManager]):
     _trusted_hosts = (
         [h.strip().lower().strip("[]") for h in _hosts_env.split(",") if h.strip()]
         if _hosts_env else
-        ["127.0.0.1", "localhost", "::1"]
+        ["127.0.0.1", "localhost", "::1", "ip6-localhost"]
     )
     if (os.environ.get("PYTEST_CURRENT_TEST")
             or os.environ.get("ALICE_TEST_MODE") == "1"):

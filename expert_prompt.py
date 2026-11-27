@@ -29,8 +29,14 @@ def render_tools_list(tools: Optional[Iterable[Any]]) -> str:
         schema = tool.get("schema") or {}
         props = schema.get("properties") or {}
         required = schema.get("required") or []
-        keys = list(required) or list(props)[:4]
-        arg_hint = ",".join(str(k) for k in keys[:6])
+        required_keys = [str(k) for k in required]
+        keys = required_keys[:6]
+        if len(keys) < 6:
+            optional = [str(k) for k in props if k not in required_keys]
+            keys += [f"{k}?" for k in optional[:6 - len(keys)]]
+        if not keys:
+            keys = [f"{k}?" for k in list(props)[:4]]
+        arg_hint = ",".join(keys)
         if arg_hint:
             lines.append(f"  • {name}({arg_hint}) — {desc}")
         else:

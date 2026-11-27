@@ -283,8 +283,8 @@ stderr: (пусто)
 
 ## Встроенные агенты
 
-В репозитории есть реализации: `pro`, `base`, `taxi`, `lavka`, `market`, `gas`,
-`legal`, `best_price`, `deep_research`. Сервер динамически получает Alice Apps
+В репозитории есть реализации: `pro`, `base`, `expert`, `taxi`, `lavka`,
+`market`, `gas`, `legal`, `best_price`, `deep_research`. Сервер динамически получает Alice Apps
 через RPC и регистрирует их как внешние приложения, поэтому фактический список
 может меняться без изменения README; смотрите `list`/`agents` в CLI.
 

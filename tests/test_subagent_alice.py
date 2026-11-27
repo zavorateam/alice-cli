@@ -66,4 +66,6 @@ def test_compact_prompt_explains_required_vs_optional():
                    ["command"])]
     out = _inject_tool_instructions("задача", tools, "auto")
     assert "ключи без '?' обязательны" in out
+    assert "- bash(command)" in out
+    assert "bash(command?)" not in out
     assert "description" in out

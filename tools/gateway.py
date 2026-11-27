@@ -639,7 +639,7 @@ def _compact_tool_line(t: dict) -> str:
     props = params.get("properties") or {}
     required = params.get("required") or []
     required_keys = [str(k) for k in required]
-    keys = required_keys[:5]
+    keys = required_keys[:6]
     if len(keys) < 6:
         optional = [str(k) for k in props if k not in required_keys]
         keys += [f"{k}?" for k in optional[:6 - len(keys)]]
