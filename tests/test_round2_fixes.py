@@ -169,17 +169,18 @@ def test_get_model_by_id_unknown_returns_404():
     assert r.json()["error"]["type"] == "invalid_request_error"
 
 
-def test_get_model_by_id_implemented_still_returns():
-    """Diagnostics-подобное поведение: implemented модель доступна через {id}, но
-    не через /v1/models. Это контракт: {id} — для отладки, список — для клиентов."""
+def test_get_model_by_id_unknown_still_returns_200():
+    """§каталог: {id} — отладочный endpoint, он отдаёт 200 и честный статус
+    даже для ещё не проверенной (unknown) или недоступной модели."""
     from tools.gateway import ModelCatalog, attach_openai_routes
     class _R:
         async def acquire(self, sid): return None
     catalog = ModelCatalog(manager_provider=lambda: None)
-    # по умолчанию status="implemented"
     app = FastAPI()
     attach_openai_routes(app, catalog, _R())
     client = TestClient(app)
     r = client.get("/v1/models/alice-expert")
     assert r.status_code == 200
-    assert r.json()["alice"]["status"] == "implemented"
+    body = r.json()
+    assert body["alice"]["status"] == "unknown"
+    assert "display_name" in body["alice"]

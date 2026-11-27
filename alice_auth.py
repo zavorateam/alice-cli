@@ -211,6 +211,23 @@ def _safe_write_file(filepath: str, content: str, mode: int = 0o600) -> bool:
     except (OSError, PermissionError) as e:
         logger.warning(f"Файл {filepath} недоступен для записи ({e}).")
         return False
+def _tighten_private_perms(filepath: str, mode: int = 0o600) -> None:
+    """Убирает group/world-доступ у существующих файлов с секретами (M3)."""
+    if not filepath:
+        return
+    try:
+        st = os.stat(filepath)
+    except OSError:
+        return
+    if not os.path.isfile(filepath):
+        return
+    if st.st_mode & 0o077:
+        try:
+            os.chmod(filepath, mode)
+        except OSError:
+            pass
+
+
 def get_or_create_device_uuid(custom_token_file: Optional[str] = None) -> str:
     if custom_token_file:
         content = _safe_read_file(custom_token_file)
@@ -346,6 +363,15 @@ def load_credentials_with_cookies(
     token_creds: Optional[AliceCredentials] = None
     cookies_creds: Optional[AliceCredentials] = None
     explicit_attempted = bool(token_source or cookies_source)
+
+    # Ранее сохранённые файлы могли остаться 0644 — ужесточаем при загрузке.
+    for _p in (
+        token_source, cookies_source,
+        *DEFAULT_TOKEN_CANDIDATES, *DEFAULT_COOKIE_CANDIDATES,
+        DEFAULT_DEVICE_UUID_FILE,
+    ):
+        if _p and os.path.isfile(_p):
+            _tighten_private_perms(_p)
 
     # 1. Явный token source
     if token_source:

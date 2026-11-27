@@ -10,36 +10,30 @@ from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optiona
 from agents.base import AliceTurnResponse
 from alice_server import AliceAgentManager
 from local_tools import LocalToolRegistry
+from tool_contract import (
+    DANGEROUS_TOOLS,
+    READ_ONLY_TOOLS,
+    TOOL_CONTRACT_VERSION,
+    build_contract,
+    parse_tool_calls,
+)
 
 logger = logging.getLogger("tool_bridge")
 
-TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL | re.IGNORECASE)
 TOOL_CALL_STRIP_RE = re.compile(r"<tool_call>.*?(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
-TOOL_CALL_OPEN_RE = re.compile(r"<tool_call>\s*(\{.*)", re.DOTALL | re.IGNORECASE)
 
 MAX_TOOL_RESULT_CHARS = 4000
 CLI_RESULT_PREVIEW_CHARS = 800
 
-SYSTEM_PROMPT = """[SYSTEM — Локальные инструменты]
+# audit H3: approve_callback=None больше не означает «разрешить всё».
+# Опасные tools требуют явного allow_without_approval=True (yolo/embedder opt-in).
+APPROVAL_UNAVAILABLE = (
+    '<tool_result tool="{name}" denied="approval_unavailable">'
+    "Инструмент {name} недоступен: канал подтверждения не настроен</tool_result>"
+)
 
-Ты — Алиса, можешь выполнять действия на машине пользователя через инструменты.
+CONTRACT_HEADER = "[SYSTEM — Локальные инструменты, "
 
-Доступные инструменты:
-{tools_list}
-
-КРИТИЧНЫЕ ПРАВИЛА:
-1. Если нужен инструмент — верни ТОЛЬКО:
-   <tool_call>{{"tool":"имя","args":{{...}}}}</tool_call>
-   Один вызов за раз, без текста вокруг.
-2. После вызова придёт <tool_result tool="...">...</tool_result> — продолжи.
-3. Если инструмент вернул ошибку — НЕ ВЫДУМЫВАЙ данные.
-4. Чтобы СОХРАНИТЬ файл пользователю — write_file (НЕ attach_file).
-   Для .xlsx/.docx — сначала write_file со скриптом .py, затем shell python3 <path>.
-5. Финальный ответ — обычный текст БЕЗ <tool_call>.
-
-[КОНЕЦ СИСТЕМЫ]
-
-{user_text}"""
 
 REMINDER = (
     "\n\n[Напоминание: только <tool_call>…</tool_call>. "
@@ -49,18 +43,25 @@ REMINDER = (
 
 class LocalToolBridge:
     def __init__(self, manager, tools, agent_id="pro", max_iterations=10,
-                 approve_callback=None, show_thinking=False):
+                 approve_callback=None, show_thinking=False,
+                 allow_without_approval: bool = False):
         self.manager = manager
         self.tools = tools
         self.agent_id = agent_id
         self.max_iterations = max_iterations
         self.approve_callback = approve_callback
         self.show_thinking = show_thinking
+        self.allow_without_approval = allow_without_approval
 
     def _build_prompt(self, user_text: str) -> str:
-        return SYSTEM_PROMPT.format(
-            tools_list=self.tools.describe_for_prompt(),
-            user_text=user_text,
+        """Единый контракт tool_contract + обрамление CLI-обёртки."""
+        contract = build_contract(
+            list(self.tools.tools.items()),
+            caller="CLI пользователя (LocalToolBridge)",
+        )
+        return (
+            f"{CONTRACT_HEADER} контракт v{TOOL_CONTRACT_VERSION}]\n\n"
+            f"{contract}\n\n[КОНЕЦ СИСТЕМЫ]\n\n{user_text}"
         )
 
     @staticmethod
@@ -69,46 +70,26 @@ class LocalToolBridge:
             return text
         return TOOL_CALL_STRIP_RE.sub("", text).strip()
 
-    def _parse_closed(self, text: str) -> List[str]:
-        return TOOL_CALL_RE.findall(text or "")
+    def _parse_calls(self, text: str) -> List[Dict[str, Any]]:
+        """Канонический парсер tool_contract (тот же, что ExpertBridge/gateway).
 
-    def _parse_open_fallback(self, text: str) -> List[str]:
-        if "<tool_call>" not in (text or "").lower():
-            return []
-        m = TOOL_CALL_OPEN_RE.search(text)
-        if not m:
-            return []
-        raw = m.group(1).strip()
-        decoder = json.JSONDecoder()
-        try:
-            _, end = decoder.raw_decode(raw)
-            return [raw[:end]]
-        except json.JSONDecodeError:
-            pass
-        opens = raw.count("{") - raw.count("}")
-        if opens > 0:
-            balanced = raw + "}" * opens
-            try:
-                _, end = decoder.raw_decode(balanced)
-                return [balanced[:end]]
-            except json.JSONDecodeError:
-                pass
-        for trim in range(1, min(len(raw), 800)):
-            candidate = raw[: len(raw) - trim].rstrip().rstrip(",")
-            opens = candidate.count("{") - candidate.count("}")
-            if opens > 0:
-                candidate = candidate + "}" * opens
-            try:
-                _, end = decoder.raw_decode(candidate)
-                return [candidate[:end]]
-            except json.JSONDecodeError:
-                continue
-        return []
-
-    def _parse_calls(self, text: str) -> List[str]:
-        calls = self._parse_closed(text)
-        if not calls:
-            calls = self._parse_open_fallback(text)
+        Allowlist строится из фактического реестра инструментов: имя вне реестра
+        вызовом не считается. Здесь больше нет второй regex-копии парсера.
+        """
+        registry = getattr(self.tools, "tools", None) or {}
+        parsed = parse_tool_calls(
+            text or "", list(registry.items()), allow_bare_json=True
+        )
+        calls: List[Dict[str, Any]] = []
+        for call in parsed:
+            name = call.get("name")
+            args = call.get("arguments")
+            if not isinstance(args, dict):
+                args = {}
+            if name == "shell" and "command" in args and "cmd" not in args:
+                cmd_value = args.pop("command")
+                args = {**args, "cmd": cmd_value}
+            calls.append({"tool": name, "args": args})
         return calls
 
     async def send_with_tools(
@@ -173,21 +154,9 @@ class LocalToolBridge:
             results_text: List[str] = []
             pending_attachments: List[Dict[str, Any]] = []
 
-            for raw_call in calls:
-                try:
-                    call = json.loads(raw_call)
-                except json.JSONDecodeError as e:
-                    results_text.append(f'<tool_result error="parse">{e}</tool_result>')
-                    yield AliceTurnResponse(
-                        dialog_id=final_dialog_id or "",
-                        request_id=f"bridge_parse_err_{iteration}",
-                        thinking_logs=[f"⚠ parse error: {e}"],
-                        is_finished=False,
-                    )
-                    continue
-
+            for call in calls:
                 name = call.get("tool") or call.get("name")
-                args = call.get("args") or call.get("arguments") or {}
+                args = call.get("args") or {}
                 if not name:
                     results_text.append('<tool_result error="no_tool">Missing "tool"</tool_result>')
                     continue
@@ -198,6 +167,17 @@ class LocalToolBridge:
                     thinking_logs=[f"🔧 {name}: {json.dumps(args, ensure_ascii=False)[:200]}"],
                     is_finished=False,
                 )
+
+                if not self.approve_callback and not self.allow_without_approval \
+                        and name not in READ_ONLY_TOOLS:
+                    results_text.append(APPROVAL_UNAVAILABLE.format(name=name))
+                    yield AliceTurnResponse(
+                        dialog_id=final_dialog_id or "",
+                        request_id=f"bridge_noapproval_{iteration}_{name}",
+                        thinking_logs=[f"⛔ {name}: канал подтверждения не настроен"],
+                        is_finished=False,
+                    )
+                    continue
 
                 if self.approve_callback:
                     try:
@@ -272,7 +252,14 @@ class LocalToolBridge:
                             is_finished=False,
                         )
 
-            current = "\n\n".join(results_text) + REMINDER
+            current = (
+                "\n\n".join(results_text)
+                + "\n\n[Задача пользователя]\n"
+                + user_text
+                + "\n\nЕсли в результатах выше уже есть ответ на задачу — дай "
+                  "финальный ответ обычным текстом, без <tool_call>. Не вызывай тот "
+                  "же инструмент повторно без необходимости."
+            )
 
         yield AliceTurnResponse(
             dialog_id=final_dialog_id or "",

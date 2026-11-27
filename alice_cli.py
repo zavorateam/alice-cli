@@ -43,6 +43,69 @@ TEXT_MUTED = "\033[38;2;130;135;145m"
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 DEFAULT_CONFIG = "alice_tools.json"
 
+# audit H1: approval должен показывать аргументы, а не только имя инструмента.
+APPROVAL_ARGS_MAX_CHARS = 300
+_SECRET_ARG_MARKERS = (
+    "token", "cookie", "secret", "password", "passwd",
+    "api_key", "apikey", "authorization", "credential", "private_key",
+)
+
+
+def _is_secret_arg_key(key: Any) -> bool:
+    lower = str(key).lower()
+    return any(marker in lower for marker in _SECRET_ARG_MARKERS)
+
+
+def mask_secret_args(value: Any) -> Any:
+    """Рекурсивно маскирует значения ключей, похожих на секреты (для prompt)."""
+    if isinstance(value, dict):
+        return {
+            k: ("***" if _is_secret_arg_key(k) else mask_secret_args(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [mask_secret_args(v) for v in value]
+    return value
+
+
+def _approval_task_list(name: str, args: Any) -> List[str]:
+    if not isinstance(args, dict):
+        return []
+    if name in ("meeseeks_batch", "meeseeks-batch"):
+        tasks = args.get("tasks")
+        if isinstance(tasks, list):
+            return [str(t) for t in tasks]
+    if name == "meeseeks":
+        task = args.get("task")
+        if task:
+            return [str(task)]
+    return []
+
+
+def render_tool_approval(name: str, args: Any, max_chars: int = APPROVAL_ARGS_MAX_CHARS) -> str:
+    """Человекочитаемый текст подтверждения: имя + аргументы с маскировкой.
+
+    Чистая функция (без I/O) — можно тестировать отдельно от CLI.
+    """
+    masked = mask_secret_args(args or {})
+    try:
+        args_json = json.dumps(masked, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        args_json = str(masked)
+    if len(args_json) > max_chars:
+        args_json = args_json[:max_chars] + "…"
+    lines = [f"Разрешить {name}?"]
+    tasks = _approval_task_list(name, args)
+    if tasks:
+        lines.append("  Задачи:")
+        for task in tasks[:10]:
+            suffix = "…" if len(task) > 200 else ""
+            lines.append(f"    • {task[:200]}{suffix}")
+        if len(tasks) > 10:
+            lines.append(f"    … ещё {len(tasks) - 10}")
+    lines.append(f"  args: {args_json}")
+    return "\n".join(lines)
+
 
 class AliceCompleter:
     def __init__(self, commands: List[str], agents: List[str]):
@@ -290,6 +353,12 @@ class AliceCliSession:
             print(f"{TEXT_MUTED}/exec <cmd>{RESET}")
             return
         print(f"{DIM}$ {arg}{RESET}")
+        # audit H2: /exec идёт через тот же approval pipeline, что и shell-tool.
+        # Без канала подтверждения (EOF/не-TTY) — отказ, а не тихий запуск.
+        approved = self.yolo or await self._approve_tool("shell", {"cmd": arg})
+        if not approved:
+            print(f"{TEXT_MUTED}⛔ /exec отклонён: нет подтверждения{RESET}")
+            return
         res = await self.tools.execute("shell", {"cmd": arg})
         if res.success:
             print(res.output)
@@ -448,10 +517,12 @@ class AliceCliSession:
     async def _approve_tool(self, name: str, args: Dict[str, Any]) -> bool:
         if self.yolo:
             return True
+        prompt = render_tool_approval(name, args)
         try:
             ans = await asyncio.to_thread(
                 input,
-                f"{ACCENT_YELLOW}Разрешить {BOLD}{name}{RESET}{ACCENT_YELLOW}? [y/N] >>> {RESET}",
+                f"{ACCENT_YELLOW}{prompt}{RESET}\n"
+                f"{ACCENT_YELLOW}  [y/N] >>> {RESET}",
             )
         except (EOFError, KeyboardInterrupt):
             return False
@@ -694,6 +765,7 @@ def _build_bridge(manager, tools, agent_id, session, show_thinking):
         manager, tools, agent_id=agent_id,
         approve_callback=(None if session.yolo else session._approve_tool),
         show_thinking=show_thinking,
+        allow_without_approval=session.yolo,
     )
 
 
@@ -713,6 +785,7 @@ def _build_meeseeks(manager, tools, raw_cfg, session, show_thinking):
                 max_iterations=int(mk.get("bridge_max_iterations", 8)),
                 approve_callback=(None if session.yolo else session._approve_tool),
                 show_thinking=show_thinking,
+                allow_without_approval=session.yolo,
             )
 
         pool = MeeseeksPool(
@@ -740,6 +813,7 @@ def _build_expert_bridge(manager, tools, session, show_thinking):
             max_iterations=8,
             approve_callback=(None if session.yolo else session._approve_tool),
             show_thinking=show_thinking,
+            allow_without_approval=session.yolo,
         )
     except Exception as e:
         print(f"\033[31m[Ошибка ExpertBridge]: {e}{RESET}")

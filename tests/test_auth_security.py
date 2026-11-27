@@ -43,14 +43,14 @@ def test_log_session_hint_does_not_leak_uuid(caplog):
         token="y0_secret_token_should_not_appear",
         cookie_header="Session_id=super_secret_session; i=xyz",
         cookie_dict={"Session_id": "super_secret_session", "yandexuid": "12345", "i": "xyz"},
-        device_uuid="00000000000001610735911788167721",
+        device_uuid="deadbeefdeadbeefdeadbeefdeadbeef",
     )
     with caplog.at_level(logging.INFO):
         _log_session_hint(creds)
     text = "\n".join(r.message for r in caplog.records)
     assert "super_secret_session" not in text
     assert "y0_secret_token" not in text
-    assert "00000000000001610735911788167721" not in text
+    assert "deadbeefdeadbeefdeadbeefdeadbeef" not in text
     assert "12345" not in text
     # но что-то должно остаться
     assert "session_hint" in text or "Session_id=present" in text or "device_fp" in text

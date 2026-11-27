@@ -98,6 +98,11 @@ class MeeseeksPool:
         self.max_concurrent = max_concurrent
         self.on_event = on_event
         self._semaphore = asyncio.Semaphore(max_concurrent)
+        # audit M4: семафора только на depth==1 мало — вложенные spawn'ы
+        # обходили лимит. Держим глобальный счётчик живых мисиксов и
+        # отказываем вложенным сверх max_concurrent (без блокировки, чтобы
+        # не было дедлока «родитель ждёт ребёнка в семафоре»).
+        self._live_spawns = 0
 
     def _resolve_agent(self, agent_id: str):
         all_ids = {a.id for a in registry.list_all()}
@@ -130,8 +135,31 @@ class MeeseeksPool:
 
         if new_depth == 1:
             async with self._semaphore:
-                return await self._do_spawn(handle, task, resolved_id, new_depth, timeout)
-        return await self._do_spawn(handle, task, resolved_id, new_depth, timeout)
+                return await self._tracked_do_spawn(
+                    handle, task, resolved_id, new_depth, timeout
+                )
+        if self._live_spawns >= self.max_concurrent:
+            await self._emit(
+                "deny", handle, resolved_id,
+                f"перегрузка: одновременно активных мисиксов ≥ {self.max_concurrent}",
+            )
+            return MeeseeksResult(
+                handle, task, False, "",
+                error=f"Перегрузка Meeseeks: активно {self._live_spawns} ≥ "
+                      f"max_concurrent={self.max_concurrent}",
+                agent_id=resolved_id, depth=new_depth,
+            )
+        return await self._tracked_do_spawn(
+            handle, task, resolved_id, new_depth, timeout
+        )
+
+    async def _tracked_do_spawn(self, handle, task, agent_id, depth, timeout):
+        """_do_spawn с учётом глобального числа живых мисиксов (audit M4)."""
+        self._live_spawns += 1
+        try:
+            return await self._do_spawn(handle, task, agent_id, depth, timeout)
+        finally:
+            self._live_spawns -= 1
 
     async def _do_spawn(self, handle, task, agent_id, depth, timeout):
         start = time.time()

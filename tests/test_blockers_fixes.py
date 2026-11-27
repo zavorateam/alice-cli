@@ -35,7 +35,7 @@ def test_alice_auth_merge_log_uses_fingerprint_not_uuid(caplog):
     import logging
     from alice_auth import load_credentials_with_cookies
     import tempfile, os
-    real_uuid = "00000000000001610735911788167721"
+    real_uuid = "deadbeefdeadbeefdeadbeefdeadbeef"
     with tempfile.TemporaryDirectory() as d:
         tok = Path(d) / "token.txt"
         tok.write_text(f"y0_testtoken\ndevice_uuid={real_uuid}\n", encoding="utf-8")
@@ -101,7 +101,7 @@ def test_warm_up_covers_pro_and_base():
     assert "alice-pro" in body, "warm_up не проверяет alice-pro"
 
 
-def test_chat_rejects_implemented_model():
+def test_chat_rejects_unavailable_model():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from tools.gateway import ModelCatalog, attach_openai_routes
@@ -118,7 +118,7 @@ def test_chat_rejects_implemented_model():
             return _S()
 
     catalog = ModelCatalog(manager_provider=lambda: None)
-    # alice-base по умолчанию "implemented", не "available"
+    catalog.set_status("alice-base", "unavailable", reason="app not installed")
     app = FastAPI()
     attach_openai_routes(app, catalog, _R())
     client = TestClient(app)
@@ -127,7 +127,7 @@ def test_chat_rejects_implemented_model():
         "messages": [{"role": "user", "content": "hi"}],
     })
     assert r.status_code == 503, f"got {r.status_code}: {r.text[:300]}"
-    assert "verified" in r.text.lower() or "model_not_verified" in r.text
+    assert "unavailable" in r.text.lower() or "model_unavailable" in r.text
 
 
 # ---------------- Bug 6: TTL/limit в SessionRegistry ----------------

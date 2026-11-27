@@ -78,9 +78,43 @@ logger = logging.getLogger("alice_server")
 def create_curl_http_app(manager: Optional[AliceAgentManager]):
     from fastapi import FastAPI, Request
     from fastapi.responses import PlainTextResponse
+    from starlette.datastructures import URL
     from tools.gateway import _check_api_key
 
     app = FastAPI(title="Alice HTTP API")
+
+    # Deployment hardening: reject DNS-rebinding Hosts and browser origins.
+    # По умолчанию разрешён только loopback; для нестандартного host задайте
+    # ALICE_TRUSTED_HOSTS, для браузерного UI — ALICE_ALLOWED_ORIGINS.
+    # TrustedHostMiddleware не используем: Starlette режет IPv6 `[::1]` в "[",
+    # поэтому проверяем hostname через URL(scope).hostname.
+    _hosts_env = (os.environ.get("ALICE_TRUSTED_HOSTS") or "").strip()
+    _trusted_hosts = (
+        [h.strip().lower().strip("[]") for h in _hosts_env.split(",") if h.strip()]
+        if _hosts_env else
+        ["127.0.0.1", "localhost", "::1"]
+    )
+    if (os.environ.get("PYTEST_CURRENT_TEST")
+            or os.environ.get("ALICE_TEST_MODE") == "1"):
+        _trusted_hosts.append("testserver")
+
+    _origins_env = (os.environ.get("ALICE_ALLOWED_ORIGINS") or "").strip()
+    _allowed_origins = {
+        o.strip() for o in _origins_env.split(",") if o.strip()
+    }
+
+    @app.middleware("http")
+    async def _host_origin_guard(request, call_next):
+        hostname = (URL(scope=request.scope).hostname or "").lower().rstrip(".")
+        if hostname not in _trusted_hosts:
+            return PlainTextResponse("Invalid host header\n", status_code=400)
+        origin = request.headers.get("origin")
+        if origin and origin not in _allowed_origins:
+            return PlainTextResponse(
+                "Origin not allowed\n", status_code=403,
+                headers={"Vary": "Origin"},
+            )
+        return await call_next(request)
 
     @app.post("/chat")
     async def chat_post(request: Request):

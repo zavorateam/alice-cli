@@ -12,3 +12,9 @@ cookies.txt
 tests/fixtures/*.zip
 token.txt
 trace_exports
+.env
+.env.*
+*.log
+.DS_Store
+*.bak
+*.orig

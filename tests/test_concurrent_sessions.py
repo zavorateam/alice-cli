@@ -120,10 +120,16 @@ def test_two_sessions_share_one_manager_but_isolated_history():
     assert mgr.create_calls == 2
     assert len(mgr.history_by_dialog) == 2
 
-    # Первый dialog (S1) содержит first+third; второй (S2) — second
+    # Первый dialog (S1) содержит first+third; второй (S2) — second.
+    # Gateway оборачивает задачу в <user_query>, поэтому проверяем вхождение
+    # задач, а не точный текст промпта (это не контракт сессий).
     d1, d2 = sorted(mgr.history_by_dialog.keys(), key=lambda k: int(k.split("-")[1]))
-    assert mgr.history_by_dialog[d1] == ["first", "third"]
-    assert mgr.history_by_dialog[d2] == ["second"]
+    s1_history = mgr.history_by_dialog[d1]
+    assert len(s1_history) == 2
+    assert "first" in s1_history[0] and "third" in s1_history[1]
+    assert [h for h in mgr.history_by_dialog[d2] if "second" in h]
+    assert len(mgr.history_by_dialog[d2]) == 1
+    assert "second" in mgr.history_by_dialog[d2][0]
 
     # И сам ответ подтверждает, что dialog_id в response — разные
     body1 = r1.json()
@@ -131,8 +137,8 @@ def test_two_sessions_share_one_manager_but_isolated_history():
     body1b = r1b.json()
     # Мы не парсим dialog_id из response (в OpenAI-формате его нет) —
     # проверяем по содержимому, что session S1 не попала в d2
-    assert "first" in mgr.history_by_dialog[d1]
-    assert "first" not in mgr.history_by_dialog[d2]
+    assert any("first" in h for h in mgr.history_by_dialog[d1])
+    assert not any("first" in h for h in mgr.history_by_dialog[d2])
 
 
 def test_active_dialog_id_drifts_but_history_per_dialog_intact():
@@ -150,8 +156,10 @@ def test_active_dialog_id_drifts_but_history_per_dialog_intact():
     # После S2 active_dialog_id = dialog S2 — глобальный дрейф
     assert mgr.active_dialog_id == "dialog-2"
     # Но история S1 осталась в dialog-1
-    assert mgr.history_by_dialog["dialog-1"] == ["one"]
-    assert mgr.history_by_dialog["dialog-2"] == ["two"]
+    dialog1 = mgr.history_by_dialog["dialog-1"]
+    assert len(dialog1) == 1 and "one" in dialog1[0]
+    dialog2 = mgr.history_by_dialog["dialog-2"]
+    assert len(dialog2) == 1 and "two" in dialog2[0]
 
 
 # ---------------- без заголовка ----------------
@@ -171,7 +179,7 @@ def test_no_header_creates_isolated_session():
     assert mgr.create_calls == 3
     assert len(mgr.history_by_dialog) == 3
     for did, history in mgr.history_by_dialog.items():
-        assert history == ["x"], f"{did}: {history}"
+        assert len(history) == 1 and "x" in history[0], f"{did}: {history}"
 
 
 # ---------------- TTL и MAX_SESSIONS ----------------

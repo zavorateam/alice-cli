@@ -665,7 +665,9 @@ async def run_hf_tool_scenarios(manager, tools, timeout):
     except Exception as exc:
         write_jsonl("hf_tool_results.jsonl", {"kind": "hf_bridge_import_error", "error": str(exc)})
         return []
-    bridge = LocalToolBridge(manager, tools, agent_id="pro", max_iterations=4, approve_callback=None, show_thinking=True)
+    # Autonomous trace run passes approve_callback=None; explicit True is the
+    # audited opt-in for headless execution (audit H3). Tools are read-only.
+    bridge = LocalToolBridge(manager, tools, agent_id="pro", max_iterations=4, approve_callback=None, allow_without_approval=True, show_thinking=True)
     # The registry contains only read-only Hub search/list/card tools; no shell, write, upload, inference or mutation tools.
     requests = [
         ("hf_mcp_model_search", "Используй один подходящий read-only инструмент Hugging Face Hub. Найди несколько открытых небольших текстовых embedding-моделей, верни реальные model ID и доступные метаданные. Не запускай inference и не скачивай веса."),
@@ -708,7 +710,8 @@ async def run_meeseeks_hf(manager, tools, timeout):
         write_jsonl("hf_tool_results.jsonl", {"kind": "meeseeks_unavailable", "error": str(exc)})
         return
     def factory(sub_manager, registry):
-        return LocalToolBridge(sub_manager, registry, agent_id="pro", max_iterations=3, approve_callback=None, show_thinking=True)
+        # Explicit opt-in for headless subagents (audit H3); registry is read-only.
+        return LocalToolBridge(sub_manager, registry, agent_id="pro", max_iterations=3, approve_callback=None, allow_without_approval=True, show_thinking=True)
     pool = MeeseeksPool(manager=manager, tools=tools, bridge_factory=factory, max_depth=2, max_concurrent=2)
     tasks = [
         "Через read-only Hugging Face Hub tool найди один небольшой открытый embedding model и верни ID плюс доступные метаданные. Не запускай модель.",
@@ -751,6 +754,7 @@ async def run_expert_bridge_scenario(manager, timeout):
             auto_download=False,
             max_iterations=2,
             approve_callback=None,
+            allow_without_approval=True,  # headless trace run; download tool disabled below
             show_thinking=True,
         )
         dialog_id = await manager.create_new_dialog(agent_id="expert", is_ephemeral=True)

@@ -3,6 +3,8 @@ from pathlib import Path
 
 EXPECTED_MODULES = [
     "__init__.py",
+    "browser_expert_test.py",
+    "browser_tap.py",
     "constants.py",
     "effective.py",
     "gateway.py",

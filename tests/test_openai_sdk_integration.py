@@ -280,16 +280,16 @@ def test_sdk_error_404_unknown_model():
         assert "not found" in str(exc_info.value)
 
 
-def test_sdk_error_503_implemented_model():
-    """alice-expert — implemented, но не verified → 503 model_not_verified."""
+def test_sdk_unknown_model_attempts_upstream():
+    """unknown (ещё не проверен) → gateway пробует запрос, а не жёсткий 503."""
     with running_gateway([]) as (url, _):
         client = _client(url)
-        with pytest.raises(openai_sdk.APIStatusError) as exc_info:
-            client.chat.completions.create(
-                model="alice-expert",
-                messages=[{"role": "user", "content": "hi"}],
-            )
-        assert exc_info.value.status_code == 503
+        completion = client.chat.completions.create(
+            model="alice-expert",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+        # Главное: нет 503 и запрос дошёл до upstream.
+        assert completion.choices[0].finish_reason in ("stop", "tool_calls")
 
 
 def test_sdk_error_400_invalid_json():

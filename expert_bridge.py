@@ -9,14 +9,19 @@ import logging
 import os
 import re
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import ipaddress
+import socket
 
 import aiohttp
 import yarl
 
 from agents.base import AliceTurnResponse
 from alice_server import AliceAgentManager
-from local_tools import LocalToolRegistry, DownloadAttachmentTool
+from local_tools import LocalToolRegistry, DownloadAttachmentTool, ToolResult
+from expert_prompt import format_tool_observation
+from tool_contract import READ_ONLY_TOOLS
 
 try:
     from playwright.async_api import async_playwright
@@ -50,6 +55,101 @@ RE_MD_LINK = re.compile(
 
 DEFAULT_DOWNLOAD_DIR = "~/Downloads"
 
+# Безопасность загрузок: лимит размера, запрет приватных хостов, проверка
+# редиректов на каждом шаге. OAuth/cookies уходят ТОЛЬКО на rpc.alice.yandex.ru.
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+MAX_DOWNLOAD_REDIRECTS = 4
+_GPROXY_HOST = "rpc.alice.yandex.ru"
+_GPROXY_PATH = "/gproxy"
+_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:158.0) Gecko/20100101 Firefox/158.0"
+
+
+def is_gproxy_url(url: str) -> bool:
+    """Строгая проверка: https + точный хост + путь /gproxy.
+
+    Подстрочная проверка ("rpc.alice.yandex.ru/gproxy" in url) опасна:
+    https://evil.tld/rpc.alice.yandex.ru/gproxy/... проходила её и получала
+    OAuth-токен и cookies в заголовках.
+    """
+    try:
+        parts = urlsplit(url or "")
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    path = parts.path or ""
+    return (
+        parts.scheme.lower() == "https"
+        and host == _GPROXY_HOST
+        and path.startswith(_GPROXY_PATH)
+    )
+
+
+def _ip_is_public(raw: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    return not (
+        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+        or ip.is_reserved or ip.is_unspecified
+    )
+
+
+def _resolve_host(host: str):
+    """Все адреса хоста (патчабельно в тестах, чтобы не ходить в DNS)."""
+    return socket.getaddrinfo(host, None)
+
+
+def host_is_public(host: str) -> bool:
+    host = (host or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    # Литеральный IP проверяем без DNS.
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return _ip_is_public(host)
+    try:
+        infos = _resolve_host(host)
+    except (socket.gaierror, OSError):
+        return False
+    addrs = {info[4][0] for info in infos if info and info[4]}
+    return bool(addrs) and all(_ip_is_public(a) for a in addrs)
+
+
+def validate_download_url(url: str) -> Tuple[bool, str]:
+    """Разрешает https на публичный хост; gproxy — особый доверенный случай."""
+    try:
+        parts = urlsplit(url or "")
+    except ValueError:
+        return False, "invalid url"
+    if parts.scheme.lower() != "https":
+        return False, "only https downloads are allowed"
+    if is_gproxy_url(url):
+        return True, ""
+    if not host_is_public(parts.hostname or ""):
+        return False, "private/loopback host is not allowed"
+    return True, ""
+
+
+def headers_for_url(url: str):
+    """Auth-заголовки ТОЛЬКО для gproxy; иначе — обычный UA без секретов."""
+    if is_gproxy_url(url):
+        return True, None  # creds добавляет вызывающий код
+    return False, {"User-Agent": _UA, "Accept": "*/*", "Accept-Encoding": "identity"}
+
+
+def safe_dest_path(download_dir: str, name: str) -> str:
+    """Имя файла без выхода за download_dir."""
+    base = os.path.realpath(os.path.expanduser(download_dir))
+    safe = re.sub(r"[^\w.\-]", "_", name or "file") or "file"
+    dest = os.path.realpath(os.path.join(base, safe))
+    if dest != base and not dest.startswith(base + os.sep):
+        return os.path.join(base, "file")
+    return dest
+
 
 class ExpertBridge:
     def __init__(
@@ -62,6 +162,7 @@ class ExpertBridge:
         max_iterations: int = 8,
         approve_callback=None,
         show_thinking: bool = False,
+        allow_without_approval: bool = False,
     ):
         self.manager = manager
         self.tools = tools
@@ -71,8 +172,13 @@ class ExpertBridge:
         self.max_iterations = max_iterations
         self.approve_callback = approve_callback
         self.show_thinking = show_thinking
+        # None-approval НЕ означает автоодобрение опасных инструментов.
+        self.allow_without_approval = bool(allow_without_approval)
 
         os.makedirs(self.download_dir, exist_ok=True)
+        self.allow_legacy_heuristics = os.environ.get(
+            "ALICE_BRIDGE_LEGACY_PARSER", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
         self._contract_established: set = set()
         self._download_context: Dict[str, Optional[str]] = {"dialog_id": None}
 
@@ -87,72 +193,13 @@ class ExpertBridge:
     # ---------- contract ----------
 
     def _build_contract(self) -> str:
-        lines = [
-            "Давай сразу договоримся о формате взаимодействия. Я пишу CLI-обёртку для нашего диалога, которая парсит твои ответы.",
-            "",
-            "ФОРМАТ — один из двух:",
-            "",
-            "1. Нужна моя машина (локальный shell, запись файлов на мой диск, скачивание файлов) → верни ТОЛЬКО JSON, без пояснений до и после, без markdown:",
-            '{"tool": "shell", "args": {"cmd": "uname -a"}}',
-            "",
-            "2. Не нужна моя машина (интернет, Python, файлы в песочнице, OCR, обычный разговор) → отвечай как всегда.",
-            "",
-            "ФОРМАТ ОТВЕТА С ИНСТРУМЕНТОМ (важно):",
-            "1. Одна короткая строка — что собираешься делать (5-15 слов). Без markdown.",
-            "2. На следующей строке — JSON-вызов.",
-            "3. Несколько инструментов подряд — по строке-описанию на каждый.",
-            "4. Финальный ответ (без инструментов) — обычный текст, без JSON.",
-            "",
-            "Пример:",
-            "Проверю систему и количество ядер.",
-            '{"tool": "shell", "args": {"cmd": "uname -a; nproc"}}',
-            "",
-            "Соберу данные по всем препаратам параллельно.",
-            '{"tool": "meeseeks_batch", "args": {"tasks": ["expert: ...", "expert: ..."]}}',
-            "",
-            "По результатам: <обычный финальный ответ>",
-            "",
-            "Без ```json-блоков, без комментариев после JSON, без пояснений в той же строке.",
-            "",
-            "Если в сообщении есть JSON — в нём НЕТ НИЧЕГО другого, кроме строки-описания над ним.",
-            "",
-            "ПРАВИЛА:",
-            "1. Read-only по умолчанию. ls, cat, uname, df, pwd, head, tail, wc, file, stat, which, id, date, uptime, ps, du, nproc — без объяснений.",
-            "2. Write/delete/modify — только с пометкой «это изменит» в следующем сообщении.",
-            "3. Секреты — никогда. Пароли, токены, ключи, .env, .ssh, cookies.",
-            "4. Сомневаешься — спроси словами, не стреляй JSON вслепую.",
-            "",
-            "Опасное (rm, mv, sudo) заблокировано на моей стороне — даже если ты пришлёшь, оно не выполнится.",
-            "",
-            "ПАЙПЫ — ЯВНО РАЗРЕШЕНЫ. И даже приветствуются.",
-            "head, tail, grep, wc, sort, awk, sed, cut, uniq, xargs — используй смело.",
-            "",
-            "ПРО write_file — ОСОБО ВАЖНО:",
-            "Это НЕ shell-команда. Это «сохрани мой же текст в файл».",
-            "Не `echo > file`, не `tee`, не `printf >`.",
-            '{"tool": "write_file", "args": {"path": "~/Downloads/test.json", "content": "{\\"hello\\":\\"world\\"}"}}',
-            "",
-            "ПРО download_attachment — ОСОБО ВАЖНО:",
-            "Если создала файл у себя (xlsx, csv, pdf, docx, png, zip...) и хочешь отдать на мой диск —",
-            "НЕ вставляй просто markdown-ссылку (я её вслепую не скачиваю). Верни JSON-вызов:",
-            '{"tool": "download_attachment", "args": {"file_guid": "34a2270-...", "filename": "cbr_rates.xlsx"}}',
-            "",
-            "FileGuid — uuid из https://rpc.alice.yandex.ru/gproxy/get_source_file?FileGuid=<uuid>.",
-            'Можно также передать "url" вместо file_guid.',
-            "Файл сохранится в ~/Downloads. Получишь ответ «Сохранено: /путь (N байт)».",
-            "",
-            "ДОСТУПНЫЕ TOOLS:",
-        ]
+        """Пользовательский Expert-промпт (raw JSON, не <tool_call>).
 
-        for name, tool in self.tools.tools.items():
-            desc = tool.description.strip().split("\n")[0]
-            lines.append(f"  • {name} — {desc}")
-
-        lines.extend([
-            "",
-            "Согласна работать в таком режиме?",
-        ])
-        return "\n".join(lines)
+        Единый источник: expert_prompt.build_expert_contract (prompts/
+        expert_preagreement.txt). Список tools рендерится динамически.
+        """
+        from expert_prompt import build_expert_contract
+        return build_expert_contract(self.tools.tools.items())
 
     def forget_hint(self, dialog_id: str):
         self._contract_established.discard(dialog_id)
@@ -186,6 +233,33 @@ class ExpertBridge:
         return calls
 
     def _parse_calls(self, text: str) -> List[Dict]:
+        """Канонический парсер (tool_contract), legacy-эвристики — opt-in.
+
+        Раньше произвольный текст, `$ command` и key-value строки могли
+        превратиться в shell-вызов. Теперь по умолчанию принимаются только
+        явные tool calls с известным именем инструмента; опасные эвристики
+        остаются доступны только через ALICE_BRIDGE_LEGACY_PARSER=1.
+        """
+        if not text:
+            return []
+        from tool_contract import parse_tool_calls
+
+        canonical = parse_tool_calls(text, self.tools.tools.items())
+        calls: List[Dict] = []
+        for c in canonical:
+            args = dict(c.get("arguments") or {})
+            if c["name"] == "shell" and "command" in args and "cmd" not in args:
+                args["cmd"] = args.pop("command")
+            calls.append({"tool": c["name"], "args": args})
+        if calls:
+            return calls
+        if self.allow_legacy_heuristics:
+            logger.warning("tool-call: сработал legacy-парсер (ALICE_BRIDGE_LEGACY_PARSER)")
+            return self._parse_calls_legacy(text)
+        return []
+
+    def _parse_calls_legacy(self, text: str) -> List[Dict]:
+
         if not text:
             return []
 
@@ -258,46 +332,18 @@ class ExpertBridge:
         return kv_calls
 
     def _extract_label_and_calls(self, text: str) -> Tuple[str, List[Dict]]:
-        """
-        Разделяет ответ на (label, calls).
-        label = последняя непустая строка до первого JSON-вызова
-                (то, что Expert написал как «сейчас сделаю X»).
-        """
+        """label = последняя непустая строка перед первым tool call."""
         if not text:
             return "", []
-
-        decoder = json.JSONDecoder()
-        calls: List[Dict] = []
-        first_json_start: Optional[int] = None
-        i, n = 0, len(text)
-
-        while i < n:
-            if text[i] == '{':
-                try:
-                    obj, end = decoder.raw_decode(text[i:])
-                    if isinstance(obj, dict):
-                        name = obj.get("tool") or obj.get("name") or obj.get("action")
-                        args = obj.get("args") or obj.get("arguments") or obj.get("params") or {}
-                        if name and isinstance(name, str):
-                            if name == "shell" and isinstance(args, dict) \
-                                    and "command" in args and "cmd" not in args:
-                                args["cmd"] = args["command"]
-                            if first_json_start is None:
-                                first_json_start = i
-                            calls.append({"tool": name, "args": args})
-                            i += end
-                            continue
-                except json.JSONDecodeError:
-                    pass
-            i += 1
-
-        if calls and first_json_start is not None:
-            prefix = text[:first_json_start].strip()
-            lines = [ln.rstrip() for ln in prefix.splitlines() if ln.strip()]
-            label = lines[-1] if lines else ""
-            return label, calls
-
-        return "", self._parse_calls(text)
+        calls = self._parse_calls(text)
+        if not calls:
+            return "", []
+        lower = text.lower()
+        positions = [pos for pos in (lower.find("<tool_call>"), text.find("{")) if pos != -1]
+        start = min(positions) if positions else 0
+        prefix = text[:start].strip()
+        lines = [ln.rstrip() for ln in prefix.splitlines() if ln.strip()]
+        return (lines[-1] if lines else ""), calls
 
     # ---------- downloads ----------
 
@@ -327,7 +373,7 @@ class ExpertBridge:
 
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context(ignore_https_errors=True)
+            context = await browser.new_context(ignore_https_errors=False)
 
             pw_cookies = []
             for k, v in self.manager.creds.cookie_dict.items():
@@ -376,59 +422,50 @@ class ExpertBridge:
                 await browser.close()
 
     async def _download(self, url: str, filename: Optional[str], dialog_id: Optional[str] = None) -> Optional[str]:
-        is_gproxy = "rpc.alice.yandex.ru/gproxy" in url
+        allowed, why = validate_download_url(url)
+        if not allowed:
+            logger.warning(f"download blocked: {why} ({url[:120]})")
+            return None
 
-        if is_gproxy:
-            headers = self.manager.creds.build_rpc_headers()
-            request_url: Any = url
-        else:
-            headers = {
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:158.0) Gecko/20100101 Firefox/158.0",
-                "Accept": "*/*",
-                "Accept-Encoding": "identity",
-            }
-            request_url = yarl.URL(url, encoded=True)
+        is_gproxy = is_gproxy_url(url)
 
         name = filename or "file"
-        safe = re.sub(r'[^\w.\-]', '_', name)
-        dest = os.path.join(self.download_dir, safe)
+        dest = safe_dest_path(self.download_dir, name)
 
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    request_url, headers=headers, allow_redirects=True,
-                    timeout=aiohttp.ClientTimeout(total=60),
-                ) as resp:
-                    if resp.status != 200:
-                        logger.warning(f"download {url[:120]}: HTTP {resp.status}. Пробую Playwright...")
-                        if is_gproxy:
-                            return await self._download_via_browser(url, filename, dialog_id)
-                        return None
-
-                    data = await resp.read()
-                    ct = resp.headers.get("Content-Type", "")
-                    cd = resp.headers.get("Content-Disposition", "")
+                status, data, resp_headers, final_url = await self._fetch_limited(
+                    session, url,
+                )
+                if status != 200:
+                    logger.warning(f"download {url[:120]}: HTTP {status}. Пробую Playwright...")
+                    if is_gproxy:
+                        return await self._download_via_browser(url, filename, dialog_id)
+                    return None
+                ct = resp_headers.get("Content-Type", "")
+                cd = resp_headers.get("Content-Disposition", "")
 
             better: Optional[str] = None
             if cd:
                 m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', cd)
                 if m:
                     better = unquote(m.group(1))
-            if not better and "response-content-disposition=" in url:
-                qs = parse_qs(url.split("?", 1)[1])
+            if not better and "response-content-disposition=" in final_url:
+                qs = parse_qs(final_url.split("?", 1)[1])
                 rcd = qs.get("response-content-disposition", [""])[0]
                 m = re.search(r'filename="?([^";]+)"?', rcd)
                 if m:
                     better = m.group(1)
             if better:
-                safe = re.sub(r'[^\w.\-]', '_', better)
-                dest = os.path.join(self.download_dir, safe)
+                dest = safe_dest_path(self.download_dir, better)
 
             if not os.path.splitext(dest)[1]:
                 dest += self._ext_from_ct(ct)
 
-            with open(dest, "wb") as f:
+            tmp = dest + ".part"
+            with open(tmp, "wb") as f:
                 f.write(data)
+            os.replace(tmp, dest)
             logger.info(f"downloaded → {dest} ({len(data)} B)")
             return dest
         except Exception as e:
@@ -436,6 +473,42 @@ class ExpertBridge:
             if is_gproxy:
                 return await self._download_via_browser(url, filename, dialog_id)
             return None
+
+    def _headers_for_download(self, url: str):
+        """Auth-заголовки вычисляются для КАЖДОГО хопа, не один раз.
+
+        Иначе 302 с gproxy уносил OAuth/cookies на чужой хост.
+        """
+        if is_gproxy_url(url):
+            return self.manager.creds.build_rpc_headers()
+        _, headers = headers_for_url(url)
+        return headers
+
+    async def _fetch_limited(self, session, url: str) -> Tuple[int, bytes, Dict[str, str], str]:
+        """GET с лимитом размера и ревалидацией каждого редиректа."""
+        current = url
+        for _hop in range(MAX_DOWNLOAD_REDIRECTS + 1):
+            allowed, why = validate_download_url(current)
+            if not allowed:
+                raise ValueError(f"unsafe redirect: {why} ({current[:120]})")
+            headers = self._headers_for_download(current)
+            async with session.get(
+                current, headers=headers, allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=60),
+            ) as resp:
+                if resp.status in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("Location")
+                    if not location:
+                        raise ValueError("redirect without Location")
+                    current = str(yarl.URL(current).join(yarl.URL(location)))
+                    continue
+                data = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    data.extend(chunk)
+                    if len(data) > MAX_DOWNLOAD_BYTES:
+                        raise ValueError(f"file too large (> {MAX_DOWNLOAD_BYTES} B)")
+                return resp.status, bytes(data), dict(resp.headers), current
+        raise ValueError("too many redirects")
 
     def _extract_files(self, turn: AliceTurnResponse, full_text: str) -> List[Dict[str, str]]:
         found: Dict[str, Dict[str, str]] = {}
@@ -479,7 +552,7 @@ class ExpertBridge:
 
     # ---------- execute ----------
 
-    async def _execute(self, name: str, args: Dict, dialog_id: Optional[str] = None) -> str:
+    async def _execute(self, name: str, args: Dict, dialog_id: Optional[str] = None) -> Any:
         if not name:
             return "[ошибка]: пустое имя инструмента"
 
@@ -497,14 +570,36 @@ class ExpertBridge:
                 approved = False
             if not approved:
                 return f"[отклонено пользователем]: {name}"
+        elif not self.allow_without_approval and name not in READ_ONLY_TOOLS:
+            return (
+                f'[denied="approval_unavailable"]: инструмент {name} требует '
+                "approval-канал; запусти CLI без yolo или разреши "
+                "allow_without_approval явно"
+            )
 
         res = await self.tools.execute(name, args)
-        if res.success:
-            out = res.output or "(пусто)"
-            if len(out) > 4000:
-                out = out[:4000] + f"\n... [обрезано {len(out)} B]"
-            return out
-        return f"[ошибка {name}]: {res.error or res.output or 'unknown'}"
+        out = res.output or ("(пусто)" if res.success else "")
+        if not out and res.error:
+            out = f"error: {res.error}"
+        elif not out:
+            out = "(пусто)"
+        if len(out) > 4000:
+            out = out[:4000] + f"\n... [обрезано {len(out)} B]"
+        if res.stdout is not None and len(res.stdout) > 4000:
+            res.stdout = res.stdout[:4000] + "\n... [обрезано]"
+        res.output = out
+        return res
+
+    def _format_result(self, name: str, result: Any) -> str:
+        """Короткая фактическая обёртка: вывод + exit_code + stderr."""
+        if isinstance(result, ToolResult):
+            stdout = result.stdout if result.stdout is not None else result.output
+            return format_tool_observation(
+                name, stdout, exit_code=result.exit_code,
+                stderr=result.stderr, stderr_suppressed=result.stderr_suppressed,
+                error=result.error,
+            )
+        return f"{name} вернул:\n\n{result}"
 
     # ---------- main ----------
 
@@ -531,10 +626,11 @@ class ExpertBridge:
         refuse_markers = ["не могу", "нет инструмент", "притормозим", "не сработает", "нет канала", "так не выйдет"]
         if ack_text and any(m in ack_text.lower() for m in refuse_markers):
             retry = (
-                "Уточню, чтобы не было недопонимания: JSON исполняю Я, не ты. "
-                "Ты просто пишешь строку — я нажимаю Enter. "
-                "Ты не получаешь доступ к моей машине — ты даёшь мне команду текстом. "
-                "Если готова — просто ответь JSON-вызовом, без предисловий."
+                "Уточню: твои собственные возможности (Python, вычисления, графики, поиск) "
+                "остаются при тебе. JSON-вызов — это дополнительный канал к моей машине: "
+                "JSON исполняю Я, не ты; ты не получаешь доступ к моей машине, а даёшь мне "
+                "команду текстом. Если для задачи нужна моя среда — верни ровно "
+                "{\"tool\": \"shell\", \"args\": {\"cmd\": \"...\"}}."
             )
             async for turn in self.manager.send_message(
                 text=retry, agent_id=self.agent_id, dialog_id=dialog_id,
@@ -584,14 +680,15 @@ class ExpertBridge:
                             is_finished=False,
                         )
                         result = await self._execute(name, args, dialog_id=final_dialog_id)
-                        preview = result if len(result) <= 800 else result[:800] + f"… ({len(result)} B)"
+                        observation = self._format_result(name, result)
+                        preview = observation if len(observation) <= 800 else observation[:800] + f"… ({len(observation)} B)"
                         yield AliceTurnResponse(
                             dialog_id=final_dialog_id,
                             request_id=f"exp_ack_res_{name}",
                             thinking_logs=[f"→ {name}:\n{preview}"],
                             is_finished=False,
                         )
-                        ack_results.append(f"Результат `{name}`:\n{result}")
+                        ack_results.append(observation)
                 else:
                     short = ack if len(ack) <= 300 else ack[:300] + "…"
                     yield AliceTurnResponse(
@@ -602,11 +699,7 @@ class ExpertBridge:
                     )
 
         if ack_results:
-            current = (
-                "Я выполнил команду, которую ты прислала в ответ на контракт:\n\n"
-                + "\n\n".join(ack_results)
-                + f"\n\nТеперь моя задача: {user_text}"
-            )
+            current = "\n\n".join(ack_results) + f"\n\n{user_text}"
         else:
             current = user_text
 
@@ -723,8 +816,9 @@ class ExpertBridge:
                 )
 
                 result = await self._execute(name, args, dialog_id=final_dialog_id)
+                observation = self._format_result(name, result)
 
-                preview = result if len(result) <= 800 else result[:800] + f"… ({len(result)} B)"
+                preview = observation if len(observation) <= 800 else observation[:800] + f"… ({len(observation)} B)"
                 yield AliceTurnResponse(
                     dialog_id=final_dialog_id,
                     request_id=f"exp_res_{iteration}_{name}",
@@ -732,13 +826,9 @@ class ExpertBridge:
                     is_finished=False,
                 )
 
-                results_for_expert.append(f"Результат `{name}`:\n{result}")
+                results_for_expert.append(observation)
 
-            current = (
-                "\n\n".join(results_for_expert)
-                + "\n\nЕсли нужен следующий инструмент — сначала строка-описание, "
-                  "потом JSON. Если готов финальный ответ — обычный текст."
-            )
+            current = "\n\n".join(results_for_expert) + "\n\nПродолжай."
 
         yield AliceTurnResponse(
             dialog_id=final_dialog_id,

@@ -26,11 +26,11 @@ class ExpertBrowser:
             return None
         url = f"https://rpc.alice.yandex.ru/gproxy/get_source_file?FileGuid={file_guid}"
         dest = os.path.join(self.download_dir, filename or f"{file_guid}.bin")
-        
+
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             context = await browser.new_context()
-            
+
             # Подкладываем cookies пользователя
             pw_cookies = []
             for k, v in self.cookies.items():
@@ -39,20 +39,20 @@ class ExpertBrowser:
                     "domain": ".yandex.ru", "path": "/"
                 })
             await context.add_cookies(pw_cookies)
-            
+
             page = await context.new_page()
             try:
                 # Ждём события скачивания при переходе по URL
                 async with page.expect_download(timeout=15000) as download_info:
                     await page.goto(url, wait_until="commit")
-                
+
                 download = await download_info.value
                 # Сохраняем с реальным именем, которое предложил сервер
                 final_path = os.path.join(self.download_dir, download.suggested_filename)
                 await download.save_as(final_path)
                 logger.info(f"✅ Скачано через браузер: {final_path}")
                 return final_path
-                
+
             except Exception as e:
                 logger.error(f"❌ Playwright download failed: {e}")
                 return None

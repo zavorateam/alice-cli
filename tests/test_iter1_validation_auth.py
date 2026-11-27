@@ -156,7 +156,7 @@ def test_forced_function_correct_call_returns_200():
 def test_strict_explicit_valid_token_bad_cookies_rejected(tmp_path, monkeypatch):
     from alice_auth import load_credentials_with_cookies
     tok = tmp_path / "token.txt"
-    tok.write_text("y0_validtoken\ndevice_uuid=00000000000001610735911788167721\n")
+    tok.write_text("y0_validtoken\ndevice_uuid=deadbeefdeadbeefdeadbeefdeadbeef\n")
     bad = tmp_path / "cookies.txt"
     bad.write_text("garbage-no-equals-signs")
     monkeypatch.chdir(tmp_path)
@@ -177,7 +177,7 @@ def test_strict_explicit_valid_token_bad_cookies_rejected(tmp_path, monkeypatch)
 def test_strict_explicit_both_valid_merges(tmp_path, monkeypatch):
     from alice_auth import load_credentials_with_cookies
     tok = tmp_path / "token.txt"
-    tok.write_text("y0_validtoken\ndevice_uuid=00000000000001610735911788167721\n")
+    tok.write_text("y0_validtoken\ndevice_uuid=deadbeefdeadbeefdeadbeefdeadbeef\n")
     ck = tmp_path / "cookies.txt"
     ck.write_text("Session_id=abc123; i=xyz; yandexuid=1234567890")
     monkeypatch.chdir(tmp_path)

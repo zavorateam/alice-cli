@@ -6,18 +6,31 @@ Phase 1: модуль самодостаточен (можно attach_openai_rou
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import os
 import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from tool_contract import (
+    TOOL_CONTRACT_VERSION,
+    normalize_tools,
+    parse_tool_calls,
+    strip_tool_call_markers,
+)
 from tools.effective import EffectiveMode, normalize_effective_mode
 from tools.manager import SessionConflictError
 
 logger = logging.getLogger("alice_gateway")
+
+# Preset, который просят static app-агенты (Такси, Лавка, Маркет, ...). Если
+# аккаунт не имеет приложения, Alice молча подменяет его на generic preset
+# (neuralsearch / agents_RnServiceAliceExpert) — это и есть «деградация».
+APP_AGENT_PRESET = "dialogovo_alice_apps_sticky"
 
 
 MODEL_TO_AGENT: Dict[str, tuple] = {
@@ -31,6 +44,33 @@ MODEL_TO_AGENT: Dict[str, tuple] = {
     "alice-market": ("market", "External"),
     "alice-legal": ("legal", "External"),
     "alice-gas": ("gas", "External"),
+    # Приложения, реально установленные на этом аккаунте (rpc.get_alice_apps).
+    # Их agent_id — UUID приложения; GenericAppAgent регистрируется динамически.
+    "alice-troika": ("38add4b2-979d-4ac9-8689-496b0674b36a", "External"),
+    "alice-steam": ("c01b1a62-d232-4b15-a8b5-dc972e672076", "External"),
+}
+
+# Метаданные для /v1/models: display-имя, тип агента и app_id (для app-моделей).
+MODEL_DISPLAY: Dict[str, Dict[str, Any]] = {
+    "alice-pro": {"name": "Alice Pro", "type": "model"},
+    "alice-base": {"name": "Alice Base", "type": "model"},
+    "alice-expert": {"name": "Alice Expert", "type": "model"},
+    "alice-deep-research": {"name": "Deep Research", "type": "agent"},
+    "alice-best-price": {"name": "Найти дешевле", "type": "agent"},
+    "alice-taxi": {"name": "Яндекс Такси", "type": "app",
+                   "app_id": "b8c1cc34-63d9-439c-96ac-b29d0c00dd49"},
+    "alice-lavka": {"name": "Яндекс Лавка", "type": "app",
+                    "app_id": "70f345ca-f81d-4aeb-8cb2-1c68693c5dc7"},
+    "alice-market": {"name": "Яндекс Маркет", "type": "app",
+                     "app_id": "9562a4ff-bafd-4949-92fa-b9b2206fae4c"},
+    "alice-legal": {"name": "Нейроюрист", "type": "app",
+                    "app_id": "16d44243-2e13-4aee-b6b6-5aabc806eb6d"},
+    "alice-gas": {"name": "Найти АЗС", "type": "app",
+                  "app_id": "d82cfec1-bb01-4c7a-8672-b836dd72ff61"},
+    "alice-troika": {"name": "Тройка", "type": "app",
+                     "app_id": "38add4b2-979d-4ac9-8689-496b0674b36a"},
+    "alice-steam": {"name": "Steam", "type": "app",
+                    "app_id": "c01b1a62-d232-4b15-a8b5-dc972e672076"},
 }
 
 
@@ -112,7 +152,10 @@ class ModelState:
     model_id: str
     agent_id: str
     requested_mode: str
-    status: str = "available"
+    # "unknown" — honest default: модель ещё не проверена (startup prime /
+    # healthcheck / живой запрос). "available"/"degraded"/"unavailable" —
+    # результат проверки. Старый default "available" врал клиентам.
+    status: str = "unknown"
     effective_mode: Optional[str] = None
     effective_preset: Optional[str] = None
     last_checked: Optional[float] = None
@@ -136,6 +179,10 @@ class ModelCatalog:
         self._states: Dict[str, ModelState] = {}
         self._expert_checks: List[float] = []
         self._lock = asyncio.Lock()
+        self._prime_lock = asyncio.Lock()
+        self._prime_done = False
+        self._available_apps: List[Dict[str, Any]] = []
+        self._apps_status: Optional[int] = None
         for mid, (aid, mode) in MODEL_TO_AGENT.items():
             self._states[mid] = ModelState(
                 model_id=mid, agent_id=aid, requested_mode=mode,
@@ -269,6 +316,190 @@ class ModelCatalog:
         s.reason = reason
         s.last_checked = time.time()
 
+    # ------------------------------------------------------------------
+    # Деградация: честная видимость fallback'ов Алисы
+    # ------------------------------------------------------------------
+
+    def agent_for_model(self, model_id: str):
+        """Возвращает зарегистрированного агента модели (или None)."""
+        state = self._states.get(model_id)
+        if state is None:
+            return None
+        try:
+            from agents import registry
+            for agent in registry.list_all():
+                if getattr(agent, "id", None) == state.agent_id:
+                    return agent
+        except Exception:
+            pass
+        return None
+
+    def degradation_reason(self, model_id: str, eff: Any,
+                           agent=None) -> Optional[str]:
+        """Причина деградации по effective-настройкам хода Алисы.
+
+        Основной сигнал — preset: static app-агенты просят
+        ``dialogovo_alice_apps_sticky``, а аккаунт без приложения молча
+        получает ``neuralsearch``/``agents_RnServiceAliceExpert``. Второй
+        сигнал — mode (Pro -> Base). Пусто -> модель работает как запрошено.
+        """
+        state = self._states.get(model_id)
+        if state is None or eff is None:
+            return None
+        reasons: List[str] = []
+        requested = state.requested_mode
+        effective = getattr(eff, "effective_mode", None)
+        if requested and effective and requested.strip().lower() != effective.strip().lower():
+            reasons.append(f"{requested} -> {effective}")
+        eff_preset = getattr(eff, "effective_preset", None)
+        if agent is None:
+            agent = self.agent_for_model(model_id)
+        display = MODEL_DISPLAY.get(model_id, {})
+        if agent is None:
+            agent_type = display.get("type") or ""
+            agent_name = display.get("name") or model_id
+            expected_preset = APP_AGENT_PRESET if agent_type == "app" else ""
+        else:
+            agent_type = getattr(agent, "type", "") or ""
+            agent_name = getattr(agent, "name", None) or model_id
+            expected_preset = (getattr(agent, "preset", None) or "").strip()
+        if expected_preset and eff_preset and eff_preset != expected_preset:
+            if agent_type == "app":
+                reasons.append(
+                    f"приложение «{agent_name}» недоступно на аккаунте; "
+                    f"вместо preset {expected_preset} используется fallback {eff_preset}"
+                )
+            else:
+                reasons.append(f"preset {expected_preset} -> fallback {eff_preset}")
+        return "; ".join(reasons) if reasons else None
+
+    def update_from_turn(self, model_id: str, turn: Any,
+                         agent=None) -> Optional[ModelState]:
+        """Обновляет статус модели по effective-настройкам завершённого хода."""
+        state = self._states.get(model_id)
+        if state is None or turn is None:
+            return state
+        eff = getattr(turn, "effective", None)
+        if eff is None:
+            return state
+        eff_mode = getattr(eff, "effective_mode", None)
+        eff_preset = getattr(eff, "effective_preset", None)
+        if not eff_mode and not eff_preset:
+            return state
+        state.effective_mode = eff_mode
+        state.effective_preset = eff_preset
+        state.trial_left = getattr(eff, "trial_left", None)
+        state.trial_limit = getattr(eff, "trial_limit", None)
+        state.last_checked = time.time()
+        reason = self.degradation_reason(model_id, eff, agent=agent)
+        if reason:
+            state.status = "degraded"
+            state.reason = reason
+        else:
+            state.status = "available"
+            state.reason = None
+        return state
+
+    async def prime_from_account(self) -> None:
+        """Startup-проверка каталога по реальному аккаунту.
+
+        1. Один раз спрашивает ``rpc.get_alice_apps()``: если приложение
+           модели недоступно на аккаунте, app-модель помечается degraded с
+           конкретной причиной (а не молча отвечает fallback'ом).
+        2. Не-app модели считаются доступными (это «реализованные» агенты);
+           их фактическая деградация выясняется на первом запросе.
+        """
+        try:
+            mgr = self._manager_provider()
+        except Exception:
+            return
+        if mgr is None:
+            return
+        rpc = getattr(mgr, "rpc", None)
+        get_apps = getattr(rpc, "get_alice_apps", None)
+        if not callable(get_apps):
+            return
+        status, apps, msg = 0, [], ""
+        try:
+            status, apps, msg = await get_apps()
+        except Exception as e:
+            status, apps, msg = 0, [], f"{type(e).__name__}: {e}"
+        self._apps_status = status
+        self._available_apps = list(apps or [])
+        app_ids = {
+            str(a.get("app_id")) for a in (apps or [])
+            if isinstance(a, dict) and a.get("app_id")
+        }
+        for state in list(self._states.values()):
+            if state.status != "unknown":
+                continue
+            agent = self.agent_for_model(state.model_id)
+            display = MODEL_DISPLAY.get(state.model_id, {})
+            is_app = (getattr(agent, "type", "") == "app"
+                      or display.get("type") == "app")
+            app_id = str(getattr(agent, "app_id", "") or display.get("app_id") or "")
+            name = (getattr(agent, "name", None) or display.get("name")
+                    or state.model_id)
+            expected_preset = (getattr(agent, "preset", "") or
+                               ("dialogovo_alice_apps_sticky" if is_app else ""))
+            if is_app:
+                if status == 200 and app_id in app_ids:
+                    state.status = "available"
+                    state.reason = None
+                else:
+                    if status != 200:
+                        detail = f"get_alice_apps failed: HTTP {status} {msg}".strip()
+                    else:
+                        detail = f"app_id {app_id} is not present in get_alice_apps"
+                    state.status = "degraded"
+                    state.reason = (
+                        f"приложение «{name}» недоступно на аккаунте "
+                        f"({detail}); вместо preset {expected_preset} "
+                        f"Alice отвечает generic fallback-пресетом"
+                    )
+                state.last_checked = time.time()
+            elif agent is not None or display:
+                # base/pro уже проверены warm_up; остальные не-app агенты
+                # работают через свои preset'ы и уточняются первым запросом.
+                state.status = "available"
+                state.reason = None
+                state.last_checked = time.time()
+        logger.info(
+            "catalog.prime: apps_http=%s available_apps=%d, %s",
+            status, len(app_ids),
+            ", ".join(f"{s.model_id}={s.status}" for s in self.list_diagnostics()),
+        )
+
+    async def ensure_primed(self) -> None:
+        """Идемпотентный startup prime (один раз на процесс)."""
+        if self._prime_done:
+            return
+        async with self._prime_lock:
+            if self._prime_done:
+                return
+            try:
+                await self.prime_from_account()
+            except Exception as e:
+                logger.warning(f"catalog.prime_from_account failed: {e!r}")
+            finally:
+                self._prime_done = True
+
+    @staticmethod
+    def model_meta(state: ModelState) -> Dict[str, Any]:
+        display = MODEL_DISPLAY.get(state.model_id, {})
+        return {
+            "agent_id": state.agent_id,
+            "display_name": display.get("name") or state.model_id,
+            "type": display.get("type") or "model",
+            "app_id": display.get("app_id"),
+            "requested_mode": state.requested_mode,
+            "effective_mode": state.effective_mode,
+            "effective_preset": state.effective_preset,
+            "status": state.status,
+            "reason": state.reason,
+            "tool_contract_version": TOOL_CONTRACT_VERSION,
+        }
+
     async def warm_up(self) -> None:
         """Healthcheck базовых моделей (base + pro), awaited до server.serve().
 
@@ -294,6 +525,9 @@ class ModelCatalog:
         s.last_checked = time.time()
 
     def to_openai_list(self) -> Dict[str, Any]:
+        # Показываем ВЕСЬ каталог с честным статусом (unknown/available/
+        # degraded/unavailable) — клиент должен видеть модель и её состояние,
+        # а не гадать, почему её нет в списке.
         return {
             "object": "list",
             "data": [
@@ -302,14 +536,9 @@ class ModelCatalog:
                     "object": "model",
                     "created": 0,
                     "owned_by": "alice-cli",
-                    "alice": {
-                        "agent_id": s.agent_id,
-                        "requested_mode": s.requested_mode,
-                        "effective_mode": s.effective_mode,
-                        "status": s.status,
-                    },
+                    "alice": self.model_meta(s),
                 }
-                for s in self.list_available()
+                for s in self.list_diagnostics()
             ],
         }
 
@@ -324,8 +553,29 @@ def _sse(payload: Dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def _tool_call_names(messages: List[dict]) -> Dict[str, str]:
+    """tool_call_id -> имя функции из assistant.tool_calls в этой же истории.
+
+    OpenAI-сообщение role="tool" часто НЕ содержит `name` (DSH присылает
+    только tool_call_id), из-за чего старый flatten писал name="" и Алиса
+    не понимала, что за наблюдение перед ней.
+    """
+    names: Dict[str, str] = {}
+    for m in messages or []:
+        for tc in m.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            cid = tc.get("id")
+            fn = tc.get("function") or {}
+            name = fn.get("name")
+            if cid and name:
+                names[str(cid)] = str(name)
+    return names
+
+
 def _flatten_messages(messages: List[dict]) -> str:
     parts = []
+    tool_names = _tool_call_names(messages)
     for m in messages:
         role = m.get("role", "user")
         content = m.get("content") or ""
@@ -340,18 +590,31 @@ def _flatten_messages(messages: List[dict]) -> str:
                 text_part = content.strip() if content else ""
                 if text_part:
                     parts.append(f"<assistant>\n{text_part}\n</assistant>")
+                # Уже выполненные вызовы — это ИСТОРИЯ, а не инструкция вызвать
+                # снова. Раньше они рендерились как <tool_call>, и Алиса на
+                # continuation повторяла тот же вызов (бесконечный цикл).
+                rendered_calls = []
                 for tc in tool_calls:
                     fn = tc.get("function") or {}
                     name = fn.get("name", "")
                     args_str = fn.get("arguments", "{}")
-                    # Приводим к формату, который понимает Алиса
-                    parts.append(f'<tool_call>{{"tool": "{name}", "args": {args_str}}}</tool_call>')
+                    cid = tc.get("id") or ""
+                    id_part = f' id="{cid}"' if cid else ""
+                    rendered_calls.append(
+                        f'<already_called tool="{name}"{id_part} args={args_str} />'
+                    )
+                parts.append(
+                    "<assistant_tool_calls>\n"
+                    + "\n".join(rendered_calls)
+                    + "\n(это уже выполненные вызовы; их результаты ниже)"
+                    + "\n</assistant_tool_calls>"
+                )
             else:
                 parts.append(f"<assistant>\n{content}\n</assistant>")
         elif role == "tool":
-            cid = m.get("tool_call_id") or ""
-            name = m.get("name") or ""
-            parts.append(f"<tool_result id={cid} name={name}>\n{content}\n</tool_result>")
+            cid = str(m.get("tool_call_id") or "")
+            name = m.get("name") or tool_names.get(cid) or ""
+            parts.append(f'<tool_result tool="{name}" id="{cid}">\n{content}\n</tool_result>')
         else: # user
             if "Current runtime context" in str(content) or "Time sampled while" in str(content):
                 # Контекст DSH оборачиваем в специальный тег
@@ -361,24 +624,44 @@ def _flatten_messages(messages: List[dict]) -> str:
     return "\n\n".join(parts).strip()
 
 
+def _compact_tool_line(t: dict) -> str:
+    """Одна строка про инструмент без полной JSON Schema.
+
+    DSH-сабагент видит 100+ tool'ов; полные схемы давали ~85 КБ prompt'а,
+    из-за чего Алиса не видела саму задачу (контекст/обрезка). Имя, ключи
+    аргументов и короткое описание — достаточно для выбора и вызова.
+    """
+    fn = t.get("function") or {}
+    name = fn.get("name", "")
+    if not name:
+        return ""
+    params = fn.get("parameters") or {}
+    props = params.get("properties") or {}
+    required = params.get("required") or []
+    required_keys = [str(k) for k in required]
+    keys = required_keys[:5]
+    if len(keys) < 6:
+        optional = [str(k) for k in props if k not in required_keys]
+        keys += [f"{k}?" for k in optional[:6 - len(keys)]]
+    if not keys:
+        keys = [f"{k}?" for k in list(props)[:4]]
+    desc = (fn.get("description") or "").strip().replace("\n", " ")
+    if len(desc) > 110:
+        desc = desc[:107] + "..."
+    arg_hint = ",".join(keys)
+    return f"- {name}({arg_hint}): {desc}" if arg_hint else f"- {name}: {desc}"
+
+
 def _inject_tool_instructions_str(tools):
     lines = ["<available_tools>"]
     for t in tools:
-        fn = t.get("function") or {}
-        name = fn.get("name", "")
-        if not name:
-            continue
-        desc = (fn.get("description") or "").strip().replace("\n", " ")
-        params = fn.get("parameters") or {"type": "object", "properties": {}}
-        lines.append(f"- {name}: {desc}")
-        try:
-            lines.append("  schema: " + json.dumps(params, ensure_ascii=False))
-        except Exception:
-            lines.append("  schema: <unserializable>")
+        line = _compact_tool_line(t)
+        if line:
+            lines.append(line)
     lines.append("</available_tools>")
     lines.append("")
     lines.append("ПРАВИЛА ВЫЗОВА ИНСТРУМЕНТОВ:")
-    lines.append("1. Твои встроенные инструменты (поиск Яндекса, карты и т.д.) ОТКЛЮЧЕНЫ. Используй ТОЛЬКО инструменты из списка выше.")
+    lines.append("1. Твои родные возможности (Python, вычисления, графики, поиск) остаются. Инструменты из списка выше — дополнительный канал к среде DSH; если действие нужно выполнить именно там, вызови инструмент.")
     lines.append("2. Если тебе нужно выполнить действие, верни ТОЛЬКО JSON-объект в теге <tool_call>, без какого-либо другого текста до или после:")
     lines.append('<tool_call>{"tool": "имя_инструмента", "args": {"параметр": "значение"}}</tool_call>')
     lines.append("3. НЕ пиши markdown-код вокруг тега <tool_call>.")
@@ -395,23 +678,29 @@ def _inject_tool_instructions(prompt: str, tools: List[dict], tool_choice: str) 
     """
     lines = ["[SYSTEM — доступные инструменты]"]
     for t in tools:
-        fn = t.get("function") or {}
-        name = fn.get("name", "")
-        if not name:
-            continue
-        desc = (fn.get("description") or "").strip().replace("\n", " ")
-        params = fn.get("parameters") or {"type": "object", "properties": {}}
-        lines.append(f"- {name}: {desc}")
-        try:
-            lines.append("  schema: " + json.dumps(params, ensure_ascii=False))
-        except Exception:
-            lines.append("  schema: <unserializable>")
+        line = _compact_tool_line(t)
+        if line:
+            lines.append(line)
     lines.append("")
     if tool_choice == "required":
         lines.append("ПРАВИЛО: вызови ровно один инструмент из списка выше.")
     else:
         lines.append("ПРАВИЛО: если нужен инструмент — верни ТОЛЬКО маркер ниже.")
     lines.append('Формат вызова: <tool_call>{"tool": "<имя>", "args": {...}}</tool_call>')
+    lines.append(
+        "В списке имя дано как name(ключи): ключи без '?' обязательны, "
+        "с '?' — опциональны. Обязательные передавай ВСЕ, включая служебные "
+        "вроде description у bash: без них клиент отклонит вызов по схеме."
+    )
+    if "<tool_result" in (prompt or ""):
+        # Continuation: наблюдение уже получено. Без этой подсказки Алиса
+        # повторяет вызов (бесконечный цикл) или отвечает мусором.
+        lines.append(
+            "ПРОДОЛЖЕНИЕ: в истории уже есть <tool_result> — это результат "
+            "выполненного вызова. Если в нём есть ответ на задачу пользователя — "
+            "дай финальный ответ обычным текстом, без <tool_call>. Не повторяй "
+            "тот же вызов без необходимости."
+        )
     lines.append("Не выдумывай имена вне списка. Не пиши текст вокруг маркера.")
     lines.append("[КОНЕЦ SYSTEM]")
     lines.append("")
@@ -555,29 +844,35 @@ def _validate_tool_request(tools: List[dict], tool_choice,
 
 def _extract_tool_calls(text: str, tools: List[dict],
                         tool_choice="auto") -> List[dict]:
-    """Парсит <tool_call>{...}</tool_call> и возвращает OpenAI tool_calls.
+    """Парсит tool calls через единый tool_contract (тот же, что CLI/MCP).
 
-    - Имя из args должно быть в tools (или в forced function, если tool_choice dict).
-    - Если tool_choice задаёт конкретную функцию — вызовы других отбрасываются.
+    Раньше здесь была локальная regex-копия: она не понимала обрезанный/
+    фенсед-JSON и расходилась с CLI. Теперь единственный источник истины —
+    tool_contract.parse_tool_calls (маркер → fenced JSON → bare JSON, с
+    восстановлением баланса скобок).
     """
     allowed = {(t.get("function") or {}).get("name") for t in tools}
     forced = _forced_function_name(tool_choice)
     if forced:
         allowed = {forced}
     calls: List[dict] = []
-    for raw in re.findall(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", text or "", re.DOTALL):
-        try:
-            obj = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        name = obj.get("tool") or obj.get("name")
-        args = obj.get("args") or obj.get("arguments") or {}
+    for parsed in parse_tool_calls(text or "", tools, allow_bare_json=True):
+        name = parsed.get("name")
         if not name or name not in allowed:
             continue
+        args = parsed.get("arguments")
+        if args is None:
+            args = {}
         calls.append({
             "id": f"call_{uuid.uuid4().hex[:16]}",
             "type": "function",
-            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            "function": {
+                "name": name,
+                "arguments": (
+                    args if isinstance(args, str)
+                    else json.dumps(args, ensure_ascii=False)
+                ),
+            },
         })
     return calls
 
@@ -742,15 +1037,7 @@ async def _run_alice_stream(session, prompt, agent_id, tools, tool_choice,
                 full_text = turn.text or ""
                 if tools:
                     tool_calls = _extract_tool_calls(full_text, tools, tool_choice)
-                eff = getattr(turn, "effective", None)
-                if eff is not None and getattr(eff, "effective_mode", None):
-                    catalog.mark_available(
-                        model,
-                        effective_mode=eff.effective_mode,
-                        effective_preset=eff.effective_preset,
-                        trial_left=eff.trial_left,
-                        trial_limit=eff.trial_limit,
-                    )
+                catalog.update_from_turn(model, turn)
                 yield {"kind": "finished", "full_text": full_text,
                        "tool_calls": tool_calls, "last_turn": turn}
                 return
@@ -904,15 +1191,7 @@ async def _run_alice_collect(session, prompt, agent_id, tools, tool_choice,
     if last is None:
         raise RuntimeError("no response from Alice")
     text = last.text or ""
-    eff = getattr(last, "effective", None)
-    if eff is not None and getattr(eff, "effective_mode", None):
-        catalog.mark_available(
-            model,
-            effective_mode=eff.effective_mode,
-            effective_preset=eff.effective_preset,
-            trial_left=eff.trial_left,
-            trial_limit=eff.trial_limit,
-        )
+    catalog.update_from_turn(model, last)
     tool_calls = _extract_tool_calls(text, tools, tool_choice) if tools else []
     return text, tool_calls, last
 
@@ -1058,6 +1337,505 @@ def _is_session_conflict(exc: BaseException) -> bool:
         cls.__name__ == "SessionConflictError"
         and getattr(cls, "__module__", "") == "tools.manager"
     )
+
+
+# ---------------------------------------------------------------------------
+# Runtime-context fingerprint: не рвать Alice dialog на каждом ходе DSH
+# ---------------------------------------------------------------------------
+
+def _message_text(content: Any) -> str:
+    """Текст content сообщения OpenAI (str | list[parts])."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in ("text", "input_text"):
+                parts.append(str(part.get("text") or ""))
+        return " ".join(parts)
+    if content is None:
+        return ""
+    return str(content)
+
+
+def _is_context_message(message: dict) -> bool:
+    """Ambient-сообщения DSH: runtime/time/skill/tool-jobs — не меняют задачу."""
+    text = _message_text(message.get("content")).strip()
+    if not text:
+        return True
+    if "Current runtime context" in text:
+        return True
+    if text.startswith("Time sampled while preparing"):
+        return True
+    if text.startswith("<system-reminder>"):
+        return True
+    if text.startswith("background job "):
+        return True
+    if "Browser time zone for this request" in text and len(text) < 2000 \
+            and "Current runtime context" not in text:
+        return True
+    return False
+
+
+def _runtime_context_fingerprint(messages: List[dict]) -> Optional[str]:
+    """Хеш последнего блока «Current runtime context» (не time-context!).
+
+    DSH кладёт runtime-context в историю на каждом ходе, поэтому старая
+    проверка «есть ли подстрока» сбрасывала dialog на каждом запросе.
+    Сбрасываем только когда отпечаток блока реально изменился.
+    """
+    last: Optional[str] = None
+    for message in messages or []:
+        text = _message_text(message.get("content"))
+        idx = text.rfind("Current runtime context")
+        if idx >= 0:
+            last = text[idx:]
+    if last is None:
+        return None
+    normalized = re.sub(r"\s+", " ", last).strip()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+async def _apply_runtime_context_reset(session, messages: List[dict]) -> bool:
+    """Сбросить dialog только при смене runtime-context. True — был сброс."""
+    fingerprint = _runtime_context_fingerprint(messages)
+    stored = getattr(session, "_runtime_context_fp", None)
+    dialog_id = getattr(session, "dialog_id", None)
+    changed = stored is not None and fingerprint != stored
+    if changed and dialog_id:
+        try:
+            await session.close(delete_dialog=True)
+        except Exception:
+            pass
+        try:
+            session.dialog_id = None
+        except Exception:
+            pass
+        try:
+            setattr(session, "_sent_history_len", None)
+        except Exception:
+            pass
+        logger.info("runtime context changed -> new Alice dialog")
+    try:
+        setattr(session, "_runtime_context_fp", fingerprint)
+    except Exception:
+        pass
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# Expert: тот же tool_contract.py, что и у CLI, но через gateway
+# ---------------------------------------------------------------------------
+
+def _tools_signature(tools: List[dict]) -> str:
+    normalized = normalize_tools(tools)
+    raw = json.dumps(normalized, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _expert_conversation_key(explicit_session_id: Optional[str],
+                             messages: List[dict]) -> Optional[str]:
+    """Стабильный ключ разговора Expert'а.
+
+    Явный X-Alice-Session-ID/metadata.session_id приоритетен. Иначе —
+    hash(первая пользовательская задача): стабилен между шагами tool-loop
+    даже если continuation не содержит system-сообщение. Для параллельных
+    субагентов с одинаковым текстом задачи лучше передавать явный session id.
+    """
+    if explicit_session_id:
+        return explicit_session_id
+    first_user = ""
+    for message in messages or []:
+        if message.get("role") == "user" and not _is_context_message(message):
+            first_user = _message_text(message.get("content")).strip()
+            if first_user:
+                break
+    if not first_user:
+        return None
+    # Ключ только по первой пользовательской задаче: system-сообщение может
+    # отсутствовать в continuation-запросе, и тогда ключ не должен меняться.
+    return "expert-" + hashlib.sha256(first_user.encode("utf-8")).hexdigest()[:24]
+
+
+def _expert_goal(messages: List[dict]) -> Optional[str]:
+    """Последняя содержательная пользовательская задача (без ambient-блоков)."""
+    goal = None
+    for message in messages or []:
+        if message.get("role") != "user" or _is_context_message(message):
+            continue
+        text = _message_text(message.get("content")).strip()
+        if text:
+            goal = text
+    return goal
+
+
+def _trailing_tool_messages(messages: List[dict]) -> List[dict]:
+    """Хвостовые role=tool сообщения (пропуская ambient-сообщения в конце)."""
+    idx = len(messages or []) - 1
+    while idx >= 0 and _is_context_message(messages[idx]):
+        idx -= 1
+    trailing: List[dict] = []
+    while idx >= 0 and messages[idx].get("role") == "tool":
+        trailing.insert(0, messages[idx])
+        idx -= 1
+    return trailing
+
+
+def _expert_contract_only_prompt(tools: List[dict]) -> str:
+    """Первый вызов Expert: ТОЛЬКО контракт, без задачи и system-тегов."""
+    from expert_prompt import build_expert_contract
+    return build_expert_contract(tools)
+
+
+def _expert_task_prompt(goal: str) -> str:
+    """Второй вызов: чистая задача обычным текстом, без служебных тегов."""
+    return goal
+
+
+def _expert_continuation_prompt(tool_messages: List[dict],
+                                goal: Optional[str],
+                                native_notes: Optional[List[str]] = None,
+                                tool_names: Optional[Dict[str, str]] = None) -> str:
+    blocks = []
+    for message in tool_messages:
+        name = (message.get("name")
+                or (tool_names or {}).get(message.get("tool_call_id") or "")
+                or "tool")
+        text = _message_text(message.get("content")).strip() or "(пусто)"
+        blocks.append(f"{name} вернул:\n\n{text}")
+    prompt = ""
+    if native_notes:
+        prompt += ("Мои результаты из предыдущего хода:\n"
+                   + "\n".join(native_notes) + "\n\n")
+    prompt += "Вот что вернули инструменты:\n\n" + "\n\n".join(blocks)
+    if goal:
+        prompt += "\n\nЗадача: " + goal
+    prompt += "\n\nПродолжай."
+    return prompt
+
+
+def _expert_resume_prompt(goal: Optional[str]) -> str:
+    text = "Продолжаем задачу."
+    if goal:
+        text += "\n\n" + goal
+    return text + "\n\nПродолжай."
+
+
+def _expert_contract_established(session, tools: List[dict]) -> bool:
+    state = getattr(session, "_expert_contract_state", None)
+    dialog_id = getattr(session, "dialog_id", None)
+    return bool(
+        state and dialog_id
+        and state.get("dialog_id") == dialog_id
+        and state.get("tools_sig") == _tools_signature(tools)
+    )
+
+
+async def _expert_perform_handshake(session, tools: List[dict],
+                                    agent_id: str) -> str:
+    """Отдельный первый вызов: только контракт, ждём согласие.
+
+    Только после этого отправляем задачу — иначе Алиса триггерится на
+    «СЕЙЧАС ВЫПОЛНИ ЗАДАЧУ» и системные теги.
+    """
+    ack_text = ""
+    handshake_error = None
+    contract = _expert_contract_only_prompt(tools)
+    logger.debug("EXPERT_HANDSHAKE_SEND: %d bytes", len(contract.encode()))
+    async for turn in session.send_message(
+        contract, agent_id=agent_id,
+    ):
+        if getattr(turn, "dialog_id", None):
+            try:
+                setattr(session, "dialog_id", turn.dialog_id)
+            except Exception:
+                pass
+        if getattr(turn, "error", None):
+            handshake_error = turn.error
+        if turn.text and turn.is_finished:
+            ack_text = turn.text
+    logger.debug("EXPERT_HANDSHAKE_ACK: %s", (ack_text or "(пусто)")[:500].replace("\n", " "))
+    if handshake_error or not (ack_text or "").strip():
+        raise RuntimeError(
+            "Expert handshake failed: "
+            + (handshake_error or "empty acknowledgment")
+        )
+    refuse_markers = ("не могу", "нет инструмент", "притормозим",
+                      "не сработает", "нет канала", "так не выйдет",
+                      "не буду", "не согласна")
+    if any(m in (ack_text or "").lower() for m in refuse_markers):
+        raise RuntimeError("Expert handshake refused: " + ack_text[:300])
+    try:
+        setattr(session, "_expert_contract_state", {
+            "dialog_id": getattr(session, "dialog_id", None),
+            "tools_sig": _tools_signature(tools),
+            "goal": None,
+            "ts": time.time(),
+        })
+    except Exception:
+        pass
+    return ack_text
+
+
+def _prepare_expert_prompt(session, tools: List[dict], flat_prompt: str,
+                           messages: List[dict]) -> Tuple[str, bool, Optional[str]]:
+    """Готовит prompt для текущего Expert-хода (без отправки).
+
+    Контракт уже установлен отдельным первым вызовом. Здесь — либо чистая
+    задача, либо tool-результаты в коротком формате. Системные теги DSH в
+    Expert не отправляются.
+    """
+    goal = _expert_goal(messages)
+    tool_messages = _trailing_tool_messages(messages)
+    if not _expert_contract_established(session, tools):
+        # Страховка: handshake не выполнен — этот ход только контракт.
+        return _expert_contract_only_prompt(tools), False, goal
+    if tool_messages:
+        native_notes = []
+        tool_names: Dict[str, str] = {}
+        for message in messages:
+            if message.get("role") == "assistant" and message.get("tool_calls"):
+                text = _message_text(message.get("content")).strip()
+                if text:
+                    native_notes.append(text)
+                for tc in message.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    if tc.get("id") and fn.get("name"):
+                        tool_names[tc["id"]] = fn["name"]
+        return (_expert_continuation_prompt(tool_messages, goal, native_notes, tool_names),
+                True, goal)
+    state = getattr(session, "_expert_contract_state", None) or {}
+    if goal and goal != state.get("goal"):
+        return _expert_task_prompt(goal), False, goal
+    return _expert_resume_prompt(goal), False, goal
+
+
+def _sync_expert_contract_state(session, tools: List[dict],
+                                goal: Optional[str]) -> None:
+    try:
+        setattr(session, "_expert_contract_state", {
+            "dialog_id": getattr(session, "dialog_id", None),
+            "tools_sig": _tools_signature(tools),
+            "goal": goal,
+            "ts": time.time(),
+        })
+    except Exception:
+        pass
+
+
+def _tool_schema(tools: List[dict], name: str) -> dict:
+    for tool in tools or []:
+        fn = tool.get("function") or {}
+        if fn.get("name") == name:
+            return fn.get("parameters") or {}
+    return {}
+
+
+def _normalize_tool_args(name: str, args: Any, tools: List[dict]) -> dict:
+    """cmd->command и прочие синонимы аргументов по схеме инструмента."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            return {}
+    if not isinstance(args, dict):
+        return {}
+    schema = _tool_schema(tools, name)
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict) or not props:
+        return args
+    required = schema.get("required") or []
+    out = dict(args)
+    for key in list(out.keys()):
+        if key in props:
+            continue
+        target = {"cmd": "command", "shell": "command", "input": "command",
+                  "command": "command"}.get(key.lower())
+        if target and target in props and target not in out:
+            out[target] = out.pop(key)
+    if set(out.keys()) & set(props.keys()):
+        return out
+    if len(out) == 1:
+        value = next(iter(out.values()))
+        target = None
+        if len(required) == 1 and required[0] in props:
+            target = required[0]
+        elif len(props) == 1:
+            target = next(iter(props))
+        elif "command" in props:
+            target = "command"
+        if target:
+            return {target: value}
+    return out
+
+
+def _openai_tool_calls_from_contract(calls: List[dict], tools: List[dict],
+                                     tool_choice: Any) -> List[dict]:
+    forced = _forced_function_name(tool_choice)
+    out: List[dict] = []
+    for call in calls:
+        name = call.get("name")
+        if not name or (forced and name != forced):
+            continue
+        args = _normalize_tool_args(name, call.get("arguments"), tools)
+        out.append({
+            "id": call.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": json.dumps(args, ensure_ascii=False, default=str),
+            },
+        })
+    return out
+
+
+def _strip_expert_call_text(text: str, allowed_names: set) -> str:
+    """Убирает JSON-вызов инструмента из текста, сохраняя native-результаты."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"<tool_call>\s*\{.*?\}\s*</tool_call>", "",
+                     text, flags=re.DOTALL)
+    decoder = json.JSONDecoder()
+    out: List[str] = []
+    i, n = 0, len(cleaned)
+    while i < n:
+        if cleaned[i] != "{":
+            out.append(cleaned[i])
+            i += 1
+            continue
+        try:
+            obj, end = decoder.raw_decode(cleaned[i:])
+        except json.JSONDecodeError:
+            out.append(cleaned[i])
+            i += 1
+            continue
+        name = None
+        if isinstance(obj, dict):
+            name = obj.get("tool") or obj.get("name") or obj.get("action")
+        if isinstance(name, str) and name in allowed_names:
+            i += end
+            continue
+        out.append(cleaned[i:i + end])
+        i += end
+    cleaned = "".join(out)
+    cleaned = re.sub(r"```(?:json)?", "", cleaned)
+    return cleaned.strip()
+
+
+def _parse_expert_tool_calls(text: str, tools: List[dict],
+                             tool_choice: Any) -> Tuple[str, List[dict]]:
+    """(content с native-текстом, OpenAI tool_calls) для Expert-ответа."""
+    if not text or not tools:
+        return text, []
+    parsed = parse_tool_calls(text, tools)
+    calls = _openai_tool_calls_from_contract(parsed, tools, tool_choice)
+    if not calls:
+        return text, []
+    names = {c["function"]["name"] for c in calls}
+    content = _strip_expert_call_text(text, names)
+    return content, calls
+
+
+# ---------------------------------------------------------------------------
+# Degradation visibility
+# ---------------------------------------------------------------------------
+
+def _degraded_notice_enabled() -> bool:
+    return os.environ.get("ALICE_SHOW_DEGRADED", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def _degraded_notice(catalog: ModelCatalog, model_id: str,
+                     turn: Any) -> Optional[str]:
+    """Короткое видимое предупреждение, если ход Алисы деградирован."""
+    if not _degraded_notice_enabled() or turn is None:
+        return None
+    eff = getattr(turn, "effective", None)
+    if eff is None:
+        return None
+    reason = catalog.degradation_reason(model_id, eff)
+    if not reason:
+        return None
+    state = catalog.get_state(model_id)
+    agent = catalog.agent_for_model(model_id)
+    display = MODEL_DISPLAY.get(model_id, {})
+    if agent is not None:
+        agent_type = getattr(agent, "type", "") or ""
+        name = getattr(agent, "name", None) or display.get("name") or model_id
+    else:
+        agent_type = display.get("type") or ""
+        name = display.get("name") or model_id
+    if agent_type == "app":
+        preset = getattr(eff, "effective_preset", None) or "generic"
+        return (f"⚠️ Алиса: приложение «{name}» недоступно на аккаунте — "
+                f"ответ через fallback '{preset}'.\n\n")
+    requested = state.requested_mode if state else None
+    effective = getattr(eff, "effective_mode", None)
+    if requested and effective and requested.strip().lower() != effective.strip().lower():
+        return (f"⚠️ Алиса: модель «{name}» деградирована "
+                f"({requested} → {effective}), ответ через fallback.\n\n")
+    return f"⚠️ Алиса: деградация — {reason}.\n\n"
+
+
+def _degraded_notice_from_state(catalog: ModelCatalog,
+                               model_id: str) -> Optional[str]:
+    """Notice из уже известного каталога — без ожидания хода.
+
+    Нужен для честного streaming: app-модели известны как degraded сразу после
+    prime, поэтому notice можно отдать первым delta и не буферизовать весь
+    ответ (раньше app-модели теряли streaming целиком).
+    """
+    if not _degraded_notice_enabled():
+        return None
+    state = catalog.get_state(model_id)
+    if state is None or state.status != "degraded":
+        return None
+    reason = (getattr(state, "reason", None) or "").strip()
+    display = MODEL_DISPLAY.get(model_id, {})
+    name = display.get("name") or model_id
+    if display.get("type") == "app":
+        m = re.search(r"fallback\s+([A-Za-z0-9_]+)", reason)
+        preset = (m.group(1) if m else None) or getattr(
+            state, "effective_preset", None
+        )
+        if preset:
+            return (f"⚠️ Алиса: приложение «{name}» недоступно на аккаунте — "
+                    f"ответ через fallback '{preset}'.\n\n")
+        # Точный preset узнается только из хода; не подставляем «generic».
+        return (f"⚠️ Алиса: приложение «{name}» недоступно на аккаунте — "
+                f"ответ через generic fallback.\n\n")
+    m = re.search(r"([A-Za-zА-Яа-я0-9_]+)\s*->\s*([A-Za-zА-Яа-я0-9_]+)", reason)
+    if m:
+        return (f"⚠️ Алиса: модель «{name}» деградирована "
+                f"({m.group(1)} → {m.group(2)}), ответ через fallback.\n\n")
+    return f"⚠️ Алиса: деградация — {reason}.\n\n"
+
+
+def _notice_buffering_needed(catalog: ModelCatalog, model_id: str) -> bool:
+    """Нужно ли буферизовать stream, чтобы notice стал первым delta."""
+    if not _degraded_notice_enabled():
+        return False
+    display = MODEL_DISPLAY.get(model_id, {})
+    if display.get("type") == "app":
+        return True
+    agent = catalog.agent_for_model(model_id)
+    if agent is not None and getattr(agent, "type", "") == "app":
+        return True
+    state = catalog.get_state(model_id)
+    return bool(state and state.status == "degraded")
+
+
+def _alice_meta(catalog: ModelCatalog, model_id: str,
+                notice: Optional[str] = None) -> Dict[str, Any]:
+    state = catalog.get_state(model_id)
+    meta = catalog.model_meta(state) if state is not None else {}
+    meta["tool_contract_version"] = TOOL_CONTRACT_VERSION
+    if notice:
+        meta["notice"] = notice
+    return meta
 
 
 def _check_api_key(request):
@@ -1237,16 +2015,21 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
 
     @app.get("/v1/models")
     async def list_models():
+        # Startup-prime (один rpc.get_alice_apps) до первого ответа: клиент
+        # должен сразу видеть честные статусы app-моделей, а не «unknown».
+        await catalog.ensure_primed()
         return catalog.to_openai_list()
 
     @app.get("/v1/models/diagnostics")
     async def list_models_diagnostics():
+        await catalog.ensure_primed()
         return catalog.to_diagnostics()
 
     async def _model_detail(request):
         # starlette.routing.Route НЕ оборачивает dict в JSONResponse
         # (это делает только FastAPI через @app.get). Возвращаем Response явно.
         from fastapi.responses import JSONResponse
+        await catalog.ensure_primed()
         model_id = request.path_params["model_id"]
         state = catalog.get_state(model_id)
         if state is None:
@@ -1255,18 +2038,24 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                            "type": "invalid_request_error"}},
                 status_code=404,
             )
+        # unknown/unavailable также отдают 200 с честным alice.status/reason:
+        # это отладочный endpoint, клиент должен видеть состояние модели.
         return JSONResponse({
             "id": state.model_id,
             "object": "model",
             "created": 0,
             "owned_by": "alice-cli",
-            "alice": {
-                "agent_id": state.agent_id,
-                "requested_mode": state.requested_mode,
-                "effective_mode": state.effective_mode,
-                "status": state.status,
-            },
+            "alice": catalog.model_meta(state),
         })
+
+    # Фоновый prime на старте (когда attach вызван из работающего event loop,
+    # как в alice_server.main_async). Идемпотентен с ensure_primed().
+    try:
+        _loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _loop = None
+    if _loop is not None:
+        _loop.create_task(catalog.ensure_primed())
 
     from starlette.routing import Route as _Route
     app.router.routes.append(
@@ -1302,29 +2091,72 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                            "type": "invalid_request_error"}},
                 status_code=400,
             )
-        
-        session_id = request.headers.get("X-Alice-Session-ID") or (body.get("metadata") or {}).get("session_id")
+
+        # max_tokens / max_completion_tokens: OpenAI-клиенты (включая DSH
+        # adapter) присылают их на каждом запросе. Upstream Alice API лимит
+        # длины НЕ принимает, а обрезать чужой ответ на стороне gateway нельзя:
+        # это ломает tool_calls/JSON. Поэтому: валидируем значение (int>0),
+        # принимаем поле, логируем в debug и не применяем (честно, не молча).
+        for _tok_field in ("max_tokens", "max_completion_tokens"):
+            if _tok_field in body and body[_tok_field] is not None:
+                _tok_val = body[_tok_field]
+                if isinstance(_tok_val, bool) or not isinstance(_tok_val, int) \
+                        or _tok_val <= 0:
+                    return JSONResponse(
+                        {"error": {"message": f"{_tok_field} must be a positive "
+                                              f"integer",
+                                   "type": "invalid_request_error"}},
+                        status_code=400,
+                    )
+                logger.debug(
+                    "%s=%s accepted but not enforced: upstream Alice API does "
+                    "not support max token limits", _tok_field, _tok_val,
+                )
+
+        explicit_session_id = (
+            request.headers.get("X-Alice-Session-ID")
+            or (body.get("metadata") or {}).get("session_id")
+        )
+        session_id = explicit_session_id
 
         if not model or not messages:
             return JSONResponse(
                 {"error": {"message": "model and messages are required", "type": "invalid_request_error"}},
                 status_code=400,
             )
-        
+
         state = catalog.get_state(model)
         if state is None:
             return JSONResponse(
                 {"error": {"message": f"model {model!r} not found", "type": "invalid_request_error"}},
                 status_code=404,
             )
-        
+
+        if state.status == "unverified":
+            state.status = "unknown"
+        if state.status == "unknown":
+            # Не отвечаем 503 до завершения фонового prime: ждём его
+            # ограниченно, затем честно пробуем запрос (статус уточнится
+            # по ходу). Жёсткий 503 оставлял gateway недоступным при гонке.
+            try:
+                await asyncio.wait_for(catalog.ensure_primed(), timeout=15)
+            except Exception:
+                pass
+            refreshed = catalog.get_state(model) or state
+            if refreshed.status == "unknown":
+                logger.warning(
+                    "model %s still unknown after prime wait; attempting upstream",
+                    model,
+                )
+            else:
+                state = refreshed
         if state.status == "unavailable":
             return JSONResponse(
-                {"error": {"message": f"model {model!r} is currently unavailable: {state.reason}",
-                           "type": "model_unavailable"}},
+                {"error": {"message": f"model {model!r} is currently unavailable: "
+                                      f"{state.reason}", "type": "model_unavailable"}},
                 status_code=503,
             )
-            
+
         _VALID_TOOL_CHOICES = {"auto", "none", "required"}
         if isinstance(tool_choice, str) and tool_choice not in _VALID_TOOL_CHOICES:
             return JSONResponse(
@@ -1333,14 +2165,22 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                            "type": "invalid_request_error"}},
                 status_code=400,
             )
-            
+
         parallel_tool_calls = body.get("parallel_tool_calls")
         if tool_choice == "none":
             tools = []
-            
+
         err = _validate_tool_request(tools, tool_choice, parallel_tool_calls)
         if err is not None:
             return JSONResponse(err, status_code=400)
+
+        # Expert-маршрут: тот же tool_contract.py, что у CLI. Для продолжения
+        # tool-loop нужен стабильный Alice-диалог; если клиент не прислал
+        # session id — выводим ключ из системного промпта + первой задачи.
+        # Это не даёт разным субагентам делить один Alice-диалог.
+        expert_mode = state.agent_id == "expert" and bool(tools)
+        if expert_mode and not explicit_session_id:
+            session_id = _expert_conversation_key(None, messages)
 
         # --- ИНИЦИАЛИЗАЦИЯ СЕССИИ (ПЕРЕМЕЩЕНО НАВЕРХ) ---
         try:
@@ -1350,37 +2190,110 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 {"error": {"message": str(e), "type": "server_error"}},
                 status_code=500,
             )
-        
-        # Проверяем, прислал ли DSH новый CONTEXT
-        has_context = any(m.get("role") == "user" and "Current runtime context" in str(m.get("content", "")) for m in messages)
-        if has_context and session.dialog_id:
-            try:
-                await session.close(delete_dialog=True)
-            except Exception:
-                pass
-            session.dialog_id = None
-        
-        is_new_chat = (session.dialog_id is None)
+
+        # §DSH: runtime-context приходит в истории на каждом ходе, поэтому
+        # сбрасываем Alice-диалог ТОЛЬКО при смене его отпечатка (явный новый
+        # контекст или новый X-Alice-Session-ID), а не при простом повторении.
+        await _apply_runtime_context_reset(session, messages)
+        is_new_chat = getattr(session, "dialog_id", None) is None
 
         # --- ФОРМИРОВАНИЕ ПРОМПТА ---
-        # Если это новый чат, добавляем жесткую инструкцию, чтобы Алиса поняла, где она находится
+        # Новый чат: короткая рамка, ЧТО сохраняем native-возможности Алисы
+        # (Python/вычисления/поиск) и добавляем инструменты среды DSH.
         if is_new_chat:
             messages = [
-                {"role": "system", "content": "ВНИМАНИЕ: Ты работаешь внутри терминальной среды DeepSeek Harness (DSH). Твои встроенные инструменты (карты, еда, погода) ОТКЛЮЧЕНЫ. Ты — AI-агент. Выполняй только то, что написано в системных инструкциях ниже, и используй только доступные инструменты."}
+                {"role": "system", "content": (
+                    "ВНИМАНИЕ: Ты работаешь внутри терминальной среды DeepSeek "
+                    "Harness (DSH). Твои родные возможности (Python, вычисления, "
+                    "графики, поиск) НЕ отключаются. Дополнительно тебе доступны "
+                    "инструменты среды DSH (shell/файлы пользователя), которые "
+                    "выполняются на стороне пользователя. Если задача требует "
+                    "действия в среде DSH — вызови инструмент в согласованном "
+                    "формате; если можно сделать своими средствами — делай своими."
+                )}
             ] + messages
 
-        prompt = _flatten_messages(messages)
-        
+        # Persistent-диалог base/pro: клиент присылает всю историю заново,
+        # поэтому в уже существующий Alice-диалог отправляем только новый
+        # хвост. Иначе история дублировалась бы на каждом шаге tool-loop.
+        client_messages_len = len(messages)
+        if not expert_mode and not is_new_chat:
+            _sent_len = getattr(session, "_sent_history_len", None)
+            if isinstance(_sent_len, int) and 0 <= _sent_len <= client_messages_len:
+                channel_messages = messages[_sent_len:]
+                if not channel_messages:
+                    # Клиент повторил тот же список без новых сообщений —
+                    # не отправляем пустой prompt, шлём последний ход.
+                    channel_messages = messages[-1:]
+            else:
+                channel_messages = messages
+        else:
+            channel_messages = messages
+        flat_prompt = _flatten_messages(channel_messages)
+        try:
+            setattr(session, "_sent_history_len", client_messages_len)
+        except Exception:
+            pass
+
         rf_raw = body.get("response_format")
         rf_suffix, rf_err = _validate_response_format(rf_raw)
         if rf_err is not None:
             return JSONResponse(rf_err, status_code=400)
         if rf_suffix:
-            prompt += rf_suffix
-            
-        if tools:
-            prompt = _inject_tool_instructions(prompt, tools, tool_choice)
-            
+            flat_prompt += rf_suffix
+
+        expert_goal: Optional[str] = None
+        if expert_mode:
+            # Контракт — отдельным первым вызовом; затем чистая задача.
+            if not _expert_contract_established(session, tools):
+                try:
+                    await _expert_perform_handshake(session, tools, state.agent_id)
+                except Exception as _he:
+                    # Не оставляем частично созданный диалог: иначе retry
+                    # пришлёт контракт второй раз в ту же беседу.
+                    if getattr(session, "dialog_id", None):
+                        try:
+                            await session.close(delete_dialog=True)
+                        except Exception:
+                            pass
+                        try:
+                            setattr(session, "dialog_id", None)
+                        except Exception:
+                            pass
+                    return JSONResponse(
+                        {"error": {"message": str(_he), "type": "expert_handshake_failed"}},
+                        status_code=502,
+                    )
+            prompt, _expert_cont, expert_goal = _prepare_expert_prompt(
+                session, tools, flat_prompt, messages
+            )
+            if rf_suffix:
+                prompt += "\n\n" + rf_suffix
+            logger.debug("EXPERT_TASK_PROMPT: %s", prompt[:400].replace("\n", " "))
+        else:
+            prompt = flat_prompt
+            if tools:
+                prompt = _inject_tool_instructions(prompt, tools, tool_choice)
+
+        # Continuation (role="tool" в истории): директива должна быть
+        # ПОСЛЕДНЕЙ, чтобы Алиса не повторяла уже выполненный вызов.
+        if tools and not expert_mode and _trailing_tool_messages(messages):
+            _forced_name = _forced_function_name(tool_choice)
+            if tool_choice == "required" or _forced_name:
+                prompt += (
+                    "\n\n[ПРОДОЛЖЕНИЕ] Выше — наблюдение инструмента "
+                    "(<tool_result>). Верни следующий вызов инструмента в "
+                    "формате <tool_call>{\"tool\": \"...\", \"args\": {...}}"
+                    "</tool_call>."
+                )
+            else:
+                prompt += (
+                    "\n\n[ПРОДОЛЖЕНИЕ] Выше — наблюдение инструмента "
+                    "(<tool_result>). Если в нём есть ответ на задачу "
+                    "пользователя — дай финальный ответ обычным текстом, без "
+                    "<tool_call>. Не повторяй тот же вызов без необходимости."
+                )
+
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
         agent_id = state.agent_id
@@ -1408,19 +2321,19 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                     {"error": {"message": str(e), "type": "server_error"}},
                     status_code=500,
                 )
-            
-            text = last.text if last else ""
-            eff = getattr(last, "effective", None) if last else None
-            if eff is not None and getattr(eff, "effective_mode", None):
-                catalog.mark_available(
-                    model,
-                    effective_mode=eff.effective_mode,
-                    effective_preset=eff.effective_preset,
-                    trial_left=eff.trial_left,
-                    trial_limit=eff.trial_limit,
-                )
-                
-            tool_calls = _extract_tool_calls(text, tools, tool_choice)
+
+            if expert_mode:
+                _sync_expert_contract_state(session, tools, expert_goal)
+            last_turn = last
+            catalog.update_from_turn(model, last)
+            raw_text = last.text if last else ""
+
+            def _parse_from(raw: str):
+                if expert_mode:
+                    return _parse_expert_tool_calls(raw, tools, tool_choice)
+                return raw, _extract_tool_calls(raw, tools, tool_choice)
+
+            text, tool_calls = _parse_from(raw_text)
 
             _forced = _forced_function_name(tool_choice)
             if _forced:
@@ -1455,8 +2368,9 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                     except Exception:
                         pass
                     if last2 is not None:
-                        text = last2.text or ""
-                        tool_calls = _extract_tool_calls(text, tools, tool_choice)
+                        last_turn = last2
+                        catalog.update_from_turn(model, last2)
+                        text, tool_calls = _parse_from(last2.text or "")
                         valid, invalid = _validate_tool_calls_args(tool_calls, tools)
                         if invalid:
                             return JSONResponse(
@@ -1475,9 +2389,14 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                     tool_calls = valid
 
             if tool_choice == "required" and not tool_calls:
+                _retry_shape = (
+                    '{"tool": "...", "args": {...}}' if expert_mode
+                    else '<tool_call>{"tool": "...", "args": {...}}</tool_call>'
+                )
                 retry_prompt = (
                     prompt + "\n\n[RETRY: обязательно вызови ровно один инструмент "
-                    "из списка выше. Текстовый ответ не принимается.]"
+                    "из списка выше. Текстовый ответ не принимается. Верни "
+                    + _retry_shape + ".]"
                 )
                 last2 = None
                 try:
@@ -1488,17 +2407,9 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 except Exception:
                     pass
                 if last2 is not None:
-                    text = last2.text or ""
-                    tool_calls = _extract_tool_calls(text, tools, tool_choice)
-                    eff2 = getattr(last2, "effective", None)
-                    if eff2 is not None and getattr(eff2, "effective_mode", None):
-                        catalog.mark_available(
-                            model,
-                            effective_mode=eff2.effective_mode,
-                            effective_preset=eff2.effective_preset,
-                            trial_left=eff2.trial_left,
-                            trial_limit=eff2.trial_limit,
-                        )
+                    last_turn = last2
+                    catalog.update_from_turn(model, last2)
+                    text, tool_calls = _parse_from(last2.text or "")
                 if not tool_calls:
                     return JSONResponse(
                         {"error": {"message": "model did not produce a tool call "
@@ -1515,9 +2426,9 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                     status_code=400,
                 )
 
-            structured_validator = _structured_output_validator(rf_raw)
+            structured_validator = _chat_structured_validator
             if structured_validator is not None and not tool_calls:
-                _ok, _verr = structured_validator(text)
+                _ok, _verr = structured_validator(last_turn.text or "")
                 if _verr is not None:
                     _retry_prompt = (
                         prompt
@@ -1533,8 +2444,10 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                     except Exception:
                         pass
                     if _last2 is not None:
-                        text = _last2.text or ""
-                        _ok2, _verr2 = structured_validator(text)
+                        last_turn = _last2
+                        catalog.update_from_turn(model, _last2)
+                        text, tool_calls = _parse_from(_last2.text or "")
+                        _ok2, _verr2 = structured_validator(_last2.text or "")
                         if _verr2 is not None:
                             return JSONResponse(
                                 {"error": {"message": f"structured output invalid after retry: {_verr2}",
@@ -1548,10 +2461,19 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                             status_code=422,
                         )
 
-            message: Dict[str, Any] = {"role": "assistant", "content": None if tool_calls else text}
-            finish_reason = "tool_calls" if tool_calls else "stop"
+            notice = (_degraded_notice(catalog, model, last_turn)
+                      if not tool_calls and structured_validator is None else None)
             if tool_calls:
-                message["tool_calls"] = tool_calls
+                message: Dict[str, Any] = {
+                    "role": "assistant",
+                    "content": (text or None) if expert_mode else None,
+                    "tool_calls": tool_calls,
+                }
+                finish_reason = "tool_calls"
+            else:
+                content = (notice or "") + (text or "")
+                message = {"role": "assistant", "content": content or None}
+                finish_reason = "stop"
             _resp = JSONResponse({
                 "id": completion_id,
                 "object": "chat.completion",
@@ -1559,6 +2481,7 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 "model": model,
                 "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
                 "usage": None,
+                "alice": _alice_meta(catalog, model, notice),
             })
             await _release_ephemeral_chat_session(
                 session, session_registry, response_store, keep_for_store=False
@@ -1586,7 +2509,25 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
 
         async def _stream_chat_body():
             sent = 0
-            buffering_for_tools = bool(tools)
+            # Известный из каталога degraded (app-модели после prime) отдаём
+            # notice'ом сразу — тогда streaming не нужно буферизовать целиком.
+            pre_notice = None if tools else _degraded_notice_from_state(
+                catalog, model
+            )
+            if pre_notice:
+                yield _sse({
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {"content": pre_notice},
+                                 "finish_reason": None}],
+                })
+            # Буферизуем, если есть tools или notice ещё не известен:
+            # notice должен стать ПЕРВЫМ content-delta, а не хвостом ответа.
+            buffering_for_tools = bool(tools) or (
+                pre_notice is None and _notice_buffering_needed(catalog, model)
+            )
             try:
                 _agen = session.send_message(prompt, agent_id=agent_id)
                 try:
@@ -1617,100 +2558,196 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                     async for _t in agen:
                         yield _t
 
-                async for turn in _chain(_first, _agen):
-                    if getattr(turn, "error", None):
-                        yield _sse({
-                            "id": completion_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model,
-                            "error": {"message": str(turn.error), "type": "upstream_error", "code": "upstream_error"},
-                        })
-                        return
-                        
-                    if buffering_for_tools:
-                        if getattr(turn, "is_finished", False):
-                            full_text = turn.text or ""
-                            tool_calls = _extract_tool_calls(full_text, tools, tool_choice)
-                            if parallel_tool_calls is False and len(tool_calls) > 1:
-                                yield _sse({
-                                    "id": completion_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model,
-                                    "error": {
-                                        "message": "parallel_tool_calls=false but model returned multiple tool calls",
-                                        "type": "parallel_tool_calls_not_supported",
-                                    },
-                                })
-                                yield "data: [DONE]\n\n"
-                                return
+                try:
+                    async for turn in _chain(_first, _agen):
+                        if getattr(turn, "error", None):
+                            yield _sse({
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
+                                "error": {"message": str(turn.error), "type": "upstream_error", "code": "upstream_error"},
+                            })
+                            return
 
-                            if tool_calls and tools:
-                                _valid, _invalid = _validate_tool_calls_args(tool_calls, tools)
-                                if _invalid:
-                                    _err = "; ".join(f"{c['function']['name']}: {e}" for c, e in _invalid)
+                        if buffering_for_tools:
+                            if getattr(turn, "is_finished", False):
+                                full_text = turn.text or ""
+                                catalog.update_from_turn(model, turn)
+                                if expert_mode:
+                                    _sync_expert_contract_state(
+                                        session, tools, expert_goal
+                                    )
+                                    expert_content, tool_calls = \
+                                        _parse_expert_tool_calls(
+                                            full_text, tools, tool_choice
+                                        )
+                                else:
+                                    expert_content = None
+                                    tool_calls = (_extract_tool_calls(
+                                        full_text, tools, tool_choice
+                                    ) if tools else [])
+                                if parallel_tool_calls is False and len(tool_calls) > 1:
                                     yield _sse({
                                         "id": completion_id,
                                         "object": "chat.completion.chunk",
                                         "created": created,
                                         "model": model,
-                                        "error": {"message": f"tool args invalid: {_err}", "type": "tool_arguments_invalid"},
-                                    })
-                                    yield "data: [DONE]\n\n"
-                                    return
-                                tool_calls = _valid
-
-                            if tool_choice == "required" and not tool_calls:
-                                yield _sse({
-                                    "id": completion_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model,
-                                    "error": {"message": "model did not produce a tool call despite tool_choice='required'", "type": "tool_choice_required_no_call"},
-                                })
-                                yield "data: [DONE]\n\n"
-                                return
-
-                            _forced = _forced_function_name(tool_choice)
-                            if _forced:
-                                wrong = [c["function"]["name"] for c in tool_calls if c["function"]["name"] != _forced]
-                                if not tool_calls or wrong:
-                                    yield _sse({
-                                        "id": completion_id,
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": model,
-                                        "error": {"message": f"tool_choice required function {_forced!r} but model produced {'no call' if not tool_calls else wrong}", "type": "tool_choice_violated"},
+                                        "error": {
+                                            "message": "parallel_tool_calls=false but model returned multiple tool calls",
+                                            "type": "parallel_tool_calls_not_supported",
+                                        },
                                     })
                                     yield "data: [DONE]\n\n"
                                     return
 
-                            if tool_calls:
-                                import re as _re
-                                clean_text = _re.sub(r"<tool_call>\s*\{.*?\}\s*</tool_call>", "", full_text, flags=_re.DOTALL).strip()
-                                if clean_text:
+                                if tool_calls and tools:
+                                    _valid, _invalid = _validate_tool_calls_args(tool_calls, tools)
+                                    if _invalid:
+                                        _err = "; ".join(f"{c['function']['name']}: {e}" for c, e in _invalid)
+                                        yield _sse({
+                                            "id": completion_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": model,
+                                            "error": {"message": f"tool args invalid: {_err}", "type": "tool_arguments_invalid"},
+                                        })
+                                        yield "data: [DONE]\n\n"
+                                        return
+                                    tool_calls = _valid
+
+                                if tool_choice == "required" and not tool_calls:
                                     yield _sse({
                                         "id": completion_id,
                                         "object": "chat.completion.chunk",
                                         "created": created,
                                         "model": model,
-                                        "choices": [{"index": 0, "delta": {"content": clean_text}, "finish_reason": None}],
+                                        "error": {"message": "model did not produce a tool call despite tool_choice='required'", "type": "tool_choice_required_no_call"},
                                     })
-                                delta_calls = [{"index": i, "id": tc["id"], "type": tc["type"], "function": tc["function"]} for i, tc in enumerate(tool_calls)]
+                                    yield "data: [DONE]\n\n"
+                                    return
+
+                                _forced = _forced_function_name(tool_choice)
+                                if _forced:
+                                    wrong = [c["function"]["name"] for c in tool_calls if c["function"]["name"] != _forced]
+                                    if not tool_calls or wrong:
+                                        yield _sse({
+                                            "id": completion_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": model,
+                                            "error": {"message": f"tool_choice required function {_forced!r} but model produced {'no call' if not tool_calls else wrong}", "type": "tool_choice_violated"},
+                                        })
+                                        yield "data: [DONE]\n\n"
+                                        return
+
+                                if tool_calls:
+                                    if expert_mode:
+                                        clean_text = (expert_content or "").strip()
+                                    else:
+                                        clean_text = strip_tool_call_markers(
+                                            full_text
+                                        )
+                                    if clean_text:
+                                        yield _sse({
+                                            "id": completion_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": model,
+                                            "choices": [{"index": 0, "delta": {"content": clean_text}, "finish_reason": None}],
+                                        })
+                                    delta_calls = [{"index": i, "id": tc["id"], "type": tc["type"], "function": tc["function"]} for i, tc in enumerate(tool_calls)]
+                                    yield _sse({
+                                        "id": completion_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model,
+                                        "choices": [{"index": 0, "delta": {"tool_calls": delta_calls}, "finish_reason": None}],
+                                    })
+                                    yield _sse({
+                                        "id": completion_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model,
+                                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                                        "alice": _alice_meta(catalog, model),
+                                    })
+                                    if include_usage:
+                                        yield _sse({
+                                            "id": completion_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": model,
+                                            "choices": [],
+                                            "usage": None,
+                                        })
+                                else:
+                                    notice = (
+                                        _degraded_notice(catalog, model, turn)
+                                        if _chat_structured_validator is None
+                                        and not pre_notice
+                                        else None
+                                    )
+                                    if _chat_structured_validator is not None:
+                                        _ok, _verr = _chat_structured_validator(full_text)
+                                        if not _ok:
+                                            yield _sse({
+                                                "id": completion_id,
+                                                "object": "chat.completion.chunk",
+                                                "created": created,
+                                                "model": model,
+                                                "error": {"message": f"structured output invalid: {_verr}", "type": "structured_output_invalid", "code": "structured_output_invalid"},
+                                            })
+                                            return
+                                    content = (notice or "") + (full_text or "")
+                                    if content:
+                                        yield _sse({
+                                            "id": completion_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": model,
+                                            "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}],
+                                        })
+                                    yield _sse({
+                                        "id": completion_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model,
+                                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                        "alice": _alice_meta(catalog, model, notice),
+                                    })
+                                yield "data: [DONE]\n\n"
+                                return
+                            continue
+
+                        if _chat_structured_validator is not None:
+                            sent = len(turn.text)
+                            if getattr(turn, "is_finished", False):
+                                _full = turn.text or ""
+                                _ok, _verr = _chat_structured_validator(_full)
+                                if not _ok:
+                                    yield _sse({
+                                        "id": completion_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model,
+                                        "error": {"message": f"structured output invalid: {_verr}", "type": "structured_output_invalid", "code": "structured_output_invalid"},
+                                    })
+                                    return
+                                if _full:
+                                    yield _sse({
+                                        "id": completion_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model,
+                                        "choices": [{"index": 0, "delta": {"content": _full}, "finish_reason": None}],
+                                    })
                                 yield _sse({
                                     "id": completion_id,
                                     "object": "chat.completion.chunk",
                                     "created": created,
                                     "model": model,
-                                    "choices": [{"index": 0, "delta": {"tool_calls": delta_calls}, "finish_reason": None}],
-                                })
-                                yield _sse({
-                                    "id": completion_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model,
-                                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                                 })
                                 if include_usage:
                                     yield _sse({
@@ -1721,65 +2758,29 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                                         "choices": [],
                                         "usage": None,
                                     })
-                            else:
-                                if _chat_structured_validator is not None:
-                                    _ok, _verr = _chat_structured_validator(full_text)
-                                    if not _ok:
-                                        yield _sse({
-                                            "id": completion_id,
-                                            "object": "chat.completion.chunk",
-                                            "created": created,
-                                            "model": model,
-                                            "error": {"message": f"structured output invalid: {_verr}", "type": "structured_output_invalid", "code": "structured_output_invalid"},
-                                        })
-                                        return
-                                if full_text:
-                                    yield _sse({
-                                        "id": completion_id,
-                                        "object": "chat.completion.chunk",
-                                        "created": created,
-                                        "model": model,
-                                        "choices": [{"index": 0, "delta": {"content": full_text}, "finish_reason": None}],
-                                    })
-                                yield _sse({
-                                    "id": completion_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model,
-                                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                                })
-                            yield "data: [DONE]\n\n"
-                            return
-                        continue
-
-                    if _chat_structured_validator is not None:
-                        sent = len(turn.text)
-                        if getattr(turn, "is_finished", False):
-                            _full = turn.text or ""
-                            _ok, _verr = _chat_structured_validator(_full)
-                            if not _ok:
-                                yield _sse({
-                                    "id": completion_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model,
-                                    "error": {"message": f"structured output invalid: {_verr}", "type": "structured_output_invalid", "code": "structured_output_invalid"},
-                                })
+                                yield "data: [DONE]\n\n"
                                 return
-                            if _full:
-                                yield _sse({
-                                    "id": completion_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model,
-                                    "choices": [{"index": 0, "delta": {"content": _full}, "finish_reason": None}],
-                                })
+                            continue
+
+                        new = turn.text[sent:]
+                        sent = len(turn.text)
+                        if new:
+                            yield _sse({
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
+                                "choices": [{"index": 0, "delta": {"content": new}, "finish_reason": None}],
+                            })
+                        if getattr(turn, "is_finished", False):
+                            catalog.update_from_turn(model, turn)
                             yield _sse({
                                 "id": completion_id,
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": model,
                                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                "alice": _alice_meta(catalog, model),
                             })
                             if include_usage:
                                 yield _sse({
@@ -1792,37 +2793,11 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                                 })
                             yield "data: [DONE]\n\n"
                             return
-                        continue
-                        
-                    new = turn.text[sent:]
-                    sent = len(turn.text)
-                    if new:
-                        yield _sse({
-                            "id": completion_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model,
-                            "choices": [{"index": 0, "delta": {"content": new}, "finish_reason": None}],
-                        })
-                    if getattr(turn, "is_finished", False):
-                        yield _sse({
-                            "id": completion_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        })
-                        if include_usage:
-                            yield _sse({
-                                "id": completion_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model,
-                                "choices": [],
-                                "usage": None,
-                            })
-                        yield "data: [DONE]\n\n"
-                        return
+                finally:
+                    try:
+                        await _agen.aclose()
+                    except Exception:
+                        pass
             except asyncio.CancelledError:
                 await session.cancel_current()
                 raise

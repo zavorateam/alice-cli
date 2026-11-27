@@ -92,7 +92,30 @@ def parse_rich_uicard(card, agent, turn, text_blocks):
         return False
 
 
+def _common_prefix_len(a: str, b: str) -> int:
+    limit = min(len(a), len(b))
+    i = 0
+    while i < limit and a[i] == b[i]:
+        i += 1
+    return i
+
+
 def compute_delta(prev, current):
+    """Нормализует кадр DeferredAliceResponse в (delta, accumulated).
+
+    Протокол Алисы присылает кадры в двух режимах:
+      * snapshot — каждый кадр это полный текущий текст ответа;
+      * true-delta — каждый кадр это новый кусок текста.
+
+    Snapshot-кадры приложений (АЗС, Лавка, ...) уточняются по ходу стрима:
+    тот же ответ перерисовывается, и новый снимок может не продолжаться
+    предыдущим (переформулировка/перестановка блоков). Старое поведение
+    ``prev + current`` в этом случае склеивало ответ с самим собой
+    (наблюдалось на live-ответе «Найти АЗС»: 2-3 копии текста). Поэтому
+    при расхождении с большим общим префиксом считаем более длинный кадр
+    новым снимком и отдаём только хвост после общего префикса. При
+    lcp == 0 это по-прежнему настоящая дельта — склеиваем.
+    """
     prev = prev or ""
     current = current or ""
     if not current:
@@ -105,4 +128,42 @@ def compute_delta(prev, current):
         return current[len(prev):], current
     if prev.startswith(current):
         return "", prev
+
+    lcp = _common_prefix_len(prev, current)
+    # Обновлённый снимок узнаём по двум признакам: кадр заметно длиннее и
+    # заметная часть старого текста сохранилась. Порог не даёт спутать это
+    # с настоящей дельтой, которая просто начинается с тех же символов
+    # (например, «A1» → «A2» — это две дельты, а не перерисовка снимка).
+    if lcp > 0 and len(current) > len(prev) + 8 and lcp >= max(24, int(len(prev) * 0.5)):
+        return current[lcp:], current
+
+    # Настоящая дельта без общего префикса — накапливаем.
     return current, prev + current
+
+
+# Шумные поля источника, которые раздувают MCP-ответ (ysclid-домены
+# занимают десятки килобайт) и не нужны модели.
+_SOURCE_KEEP_KEYS = ("DocumentTitle", "Description", "ForcedShortUrl", "FullUrl")
+
+
+def normalize_sources(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Чистит и дедуплицирует источники по URL.
+
+    Оставляет только содержательные поля и одну запись на URL: Алиса
+    присылает одни и те же источники в разных кадрах с разными
+    счётчиками сносок и служебными блоками (UrlMenu, ysclid_domains_data).
+    """
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    for src in sources or []:
+        if not isinstance(src, dict):
+            continue
+        url = (src.get("FullUrl") or "").strip()
+        key = url.lower() or json.dumps(src, sort_keys=True, ensure_ascii=False)
+        if key in seen:
+            continue
+        seen.add(key)
+        clean = {k: src[k] for k in _SOURCE_KEEP_KEYS if src.get(k)}
+        if clean:
+            out.append(clean)
+    return out

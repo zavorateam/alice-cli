@@ -3,17 +3,110 @@
 Local Tool Registry: shell, файлы (expanduser, root-jail), MCP stdio, WriteFile.
 """
 import asyncio
+import fnmatch
 import json
 import logging
 import os
 import re
 import shlex
+import signal
+import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("local_tools")
 MAX_OUTPUT_BYTES = 8192
 SHELL_META = [";", "|", "&", "`", "$(", ">", "<", "\n"]
+
+# --- security: env shell-процесса (audit H5) ---
+# Не пробрасываем дочернему shell'у переменные, значения которых модель может
+# прочитать через `env`/`printenv` и отправить на серверы Яндекса.
+_SECRET_ENV_MARKERS = (
+    "ALICE_", "YANDEX", "TOKEN", "SECRET", "COOKIE", "PASSWORD", "PASSWD",
+    "API_KEY", "APIKEY", "CREDENTIAL", "AWS_", "PRIVATE_KEY",
+    "SSH_AUTH_SOCK", "GPG_AGENT", "DSH_",
+)
+
+
+def sanitize_shell_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Минимальное окружение для shell: без токенов, куки и ключей (H5).
+
+    По умолчанию берётся os.environ и из него выкидываются «секретные»
+    переменные; PATH/HOME/LANG и т.п. остаются, чтобы обычные команды работали.
+    """
+    source = dict(os.environ if env is None else env)
+    cleaned: Dict[str, str] = {}
+    for key, value in source.items():
+        upper = key.upper()
+        if any(marker in upper for marker in _SECRET_ENV_MARKERS):
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+# --- security: sensitive path denylist (audit C3/H6) ---
+# Даже внутри files.root модель не должна читать/отправлять известные места
+# хранения секретов. Override — только files.allow_sensitive_paths=true.
+SENSITIVE_DIR_NAMES = frozenset({
+    ".ssh", ".aws", ".gnupg", ".dsh", ".kube", ".password-store",
+})
+SENSITIVE_PATH_MARKERS = (
+    ".config/gcloud",
+    ".config/google-chrome",
+    ".config/chromium",
+    ".config/brave-browser",
+    ".config/microsoft-edge",
+    ".config/gh",
+    ".mozilla",
+    "library/keychains",
+    "library/application support/google/chrome",
+    "library/application support/firefox",
+    "library/application support/brave",
+    "library/safari",
+    "library/cookies",
+    "appdata/local/google/chrome/user data",
+    "appdata/roaming/mozilla",
+)
+SENSITIVE_FILE_NAMES = frozenset({
+    "token.txt", ".alice_cookies", ".alice_token", ".alice_device_uuid",
+    "cookies.txt", ".netrc", ".env",
+})
+SENSITIVE_FILE_GLOBS = (
+    "*.pem", "*.key", "*.p12", "*.pfx",
+    "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
+    ".env.*", "*.env",
+)
+
+SENSITIVE_PATH_DENIED = (
+    "Доступ к чувствительному пути запрещён: {path}. "
+    "Override: files.allow_sensitive_paths=true в alice_tools.json"
+)
+
+
+def is_sensitive_path(path: str) -> bool:
+    """True, если путь после realpath указывает на место хранения секретов.
+
+    Ошибки нормализации трактуются как «запрещено» (fail-closed).
+    """
+    if not path:
+        return False
+    try:
+        real = os.path.realpath(os.path.expanduser(path))
+    except (OSError, ValueError):
+        return True
+    base = os.path.basename(real.rstrip(os.sep)).lower()
+    if base in SENSITIVE_FILE_NAMES:
+        return True
+    if any(fnmatch.fnmatchcase(base, pattern) for pattern in SENSITIVE_FILE_GLOBS):
+        return True
+    normalized = real.replace(os.sep, "/").lower()
+    parts = [p for p in normalized.split("/") if p]
+    if any(part in SENSITIVE_DIR_NAMES for part in parts):
+        return True
+    padded = "/" + normalized.strip("/") + "/"
+    if any(f"/{marker}/" in padded for marker in SENSITIVE_PATH_MARKERS):
+        return True
+    return False
 
 
 @dataclass
@@ -22,6 +115,10 @@ class ToolResult:
     output: str
     error: Optional[str] = None
     attachments: List[Dict[str, Any]] = field(default_factory=list)
+    stdout: Optional[str] = None
+    stderr: Optional[str] = None
+    exit_code: Optional[int] = None
+    stderr_suppressed: bool = False
 
 
 class LocalTool:
@@ -118,6 +215,18 @@ class ShellTool(LocalTool):
         if strict_err:
             return ToolResult(False, "", strict_err)
 
+        # H5: дочерний shell не должен видеть ALICE_TOKEN/YANDEX*/COOKIE/и т.п.
+        child_env = sanitize_shell_env()
+        # H6/M: отдельная сессия → killpg на таймауте убьёт и потомков.
+        spawn_kwargs: Dict[str, Any] = {
+            "cwd": self.cwd,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "env": child_env,
+        }
+        if os.name != "nt":
+            spawn_kwargs["start_new_session"] = True
+
         tokens: Optional[List[str]] = None
         if self.strict and self.allowed:
             try:
@@ -133,24 +242,18 @@ class ShellTool(LocalTool):
             if tokens is None:
                 tokens = shlex.split(cmd)
             tokens = [os.path.expanduser(t) if t.startswith("~") else t for t in tokens]
-            proc = await asyncio.create_subprocess_exec(
-                *tokens, cwd=self.cwd,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
+            proc = await asyncio.create_subprocess_exec(*tokens, **spawn_kwargs)
         else:
-            proc = await asyncio.create_subprocess_shell(
-                cmd, cwd=self.cwd,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
+            proc = await asyncio.create_subprocess_shell(cmd, **spawn_kwargs)
 
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
         except asyncio.TimeoutError:
-            proc.kill()
+            self._kill_process_group(proc)
             await proc.wait()
             return ToolResult(False, "", f"Таймаут {self.timeout}s")
         except asyncio.CancelledError:
-            proc.kill()
+            self._kill_process_group(proc)
             raise
 
         out = stdout.decode("utf-8", errors="replace")
@@ -158,8 +261,30 @@ class ShellTool(LocalTool):
         combined = out + (f"\n[stderr]\n{err}" if err else "")
         if len(combined) > MAX_OUTPUT_BYTES:
             combined = combined[:MAX_OUTPUT_BYTES] + f"\n... [truncated, {len(combined)}B]"
-        return ToolResult(proc.returncode == 0, combined,
-                          None if proc.returncode == 0 else f"exit {proc.returncode}")
+        # Не считаем подавлением упоминание в кавычках/аргументах.
+        cmd_for_detect = re.sub(r"'[^']*'|\"[^\"]*\"", "", cmd)
+        suppressed = (not err.strip()) and bool(
+            re.search(r"(?:2\s*>>?\s*|&>\s*)/dev/null", cmd_for_detect)
+        )
+        return ToolResult(
+            proc.returncode == 0, combined,
+            None if proc.returncode == 0 else f"exit {proc.returncode}",
+            stdout=out, stderr=err, exit_code=proc.returncode,
+            stderr_suppressed=suppressed,
+        )
+
+    @staticmethod
+    def _kill_process_group(proc) -> None:
+        """SIGKILL всей группе процессов, иначе `sleep &`/`bash -c` переживут."""
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.kill()
+        except (ProcessLookupError, OSError):
+            pass
 
 
 class ReadFileTool(LocalTool):
@@ -167,9 +292,11 @@ class ReadFileTool(LocalTool):
     description = "Прочитать текстовый файл (UTF-8)."
     arg_schema = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
 
-    def __init__(self, root: str = "/", max_bytes: int = MAX_OUTPUT_BYTES):
+    def __init__(self, root: str = "/", max_bytes: int = MAX_OUTPUT_BYTES,
+                 allow_sensitive: bool = False):
         self.root = os.path.realpath(os.path.expanduser(root))
         self.max_bytes = max_bytes
+        self.allow_sensitive = allow_sensitive
 
     async def execute(self, args):
         path = (args.get("path") or "").strip()
@@ -178,6 +305,8 @@ class ReadFileTool(LocalTool):
         real = os.path.realpath(os.path.expanduser(path))
         if not (real == self.root or real.startswith(self.root + os.sep)):
             return ToolResult(False, "", f"Путь вне {self.root} (задайте files.root в конфиге)")
+        if not self.allow_sensitive and is_sensitive_path(real):
+            return ToolResult(False, "", SENSITIVE_PATH_DENIED.format(path=real))
         try:
             with open(real, "rb") as f:
                 data = f.read(self.max_bytes + 1)
@@ -195,8 +324,9 @@ class ListDirTool(LocalTool):
     description = "Список файлов в директории."
     arg_schema = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
 
-    def __init__(self, root: str = "/"):
+    def __init__(self, root: str = "/", allow_sensitive: bool = False):
         self.root = os.path.realpath(os.path.expanduser(root))
+        self.allow_sensitive = allow_sensitive
 
     async def execute(self, args):
         path = (args.get("path") or "").strip()
@@ -208,10 +338,15 @@ class ListDirTool(LocalTool):
                 False, "",
                 f"Путь вне {self.root}. Текущий root — задайте files.root в alice_tools.json"
             )
+        if not self.allow_sensitive and is_sensitive_path(real):
+            return ToolResult(False, "", SENSITIVE_PATH_DENIED.format(path=real))
         try:
             entries = []
             for name in sorted(os.listdir(real)):
                 full = os.path.join(real, name)
+                # Не рекламируем модели имена секретных файлов/каталогов.
+                if not self.allow_sensitive and is_sensitive_path(full):
+                    continue
                 kind = "DIR " if os.path.isdir(full) else "FILE"
                 size = os.path.getsize(full) if os.path.isfile(full) else 0
                 entries.append(f"{kind} {size:>8} {name}")
@@ -235,9 +370,11 @@ class AttachFileTool(LocalTool):
         "required": ["path"],
     }
 
-    def __init__(self, root: str = "/", max_bytes: int = 20 * 1024 * 1024):
+    def __init__(self, root: str = "/", max_bytes: int = 20 * 1024 * 1024,
+                 allow_sensitive: bool = False):
         self.root = os.path.realpath(os.path.expanduser(root))
         self.max_bytes = max_bytes
+        self.allow_sensitive = allow_sensitive
 
     async def execute(self, args):
         path = (args.get("path") or "").strip()
@@ -246,6 +383,8 @@ class AttachFileTool(LocalTool):
         real = os.path.realpath(os.path.expanduser(path))
         if not (real == self.root or real.startswith(self.root + os.sep)):
             return ToolResult(False, "", f"Путь вне {self.root}")
+        if not self.allow_sensitive and is_sensitive_path(real):
+            return ToolResult(False, "", SENSITIVE_PATH_DENIED.format(path=real))
         if not os.path.isfile(real):
             return ToolResult(False, "", f"Файл не найден: {real}")
         size = os.path.getsize(real)
@@ -278,9 +417,34 @@ class WriteFileTool(LocalTool):
         "required": ["path", "content"],
     }
 
-    def __init__(self, root: str = "~/Downloads", max_bytes: int = 10 * 1024 * 1024):
+    def __init__(self, root: str = "~/Downloads", max_bytes: int = 10 * 1024 * 1024,
+                 allow_sensitive: bool = False):
         self.root = os.path.realpath(os.path.expanduser(root))
         self.max_bytes = max_bytes
+        self.allow_sensitive = allow_sensitive
+
+    @staticmethod
+    def _atomic_write(real: str, data: bytes, file_mode: int = 0o600) -> None:
+        """Запись через temp-файл в той же директории + os.replace (атомарно).
+
+        Гарантирует: файл не остаётся частично записанным при сбое, права 0600.
+        """
+        directory = os.path.dirname(real) or "."
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".alice_write_", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, file_mode)
+            os.replace(tmp, real)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     async def execute(self, args):
         path = (args.get("path") or "").strip()
@@ -303,15 +467,24 @@ class WriteFileTool(LocalTool):
                 False, "",
                 f"Путь вне write_root ({self.root}). Используй путь внутри {self.root}"
             )
+        if not self.allow_sensitive and is_sensitive_path(real):
+            return ToolResult(False, "", SENSITIVE_PATH_DENIED.format(path=real))
 
-        size = len(content.encode(encoding, errors="replace"))
+        content_bytes = content.encode(encoding, errors="replace")
+        size = len(content_bytes)
         if size > self.max_bytes:
             return ToolResult(False, "", f"Содержимое слишком большое: {size} > {self.max_bytes}")
 
+        data = content_bytes
+        if mode == "a":
+            try:
+                with open(real, "rb") as f:
+                    data = f.read() + content_bytes
+            except FileNotFoundError:
+                data = content_bytes
+
         try:
-            os.makedirs(os.path.dirname(real) or ".", exist_ok=True)
-            with open(real, mode, encoding=encoding) as f:
-                f.write(content)
+            self._atomic_write(real, data)
             verb = "дописан" if mode == "a" else "сохранён"
             return ToolResult(True, f"Файл {verb}: {real} ({size} байт)")
         except Exception as e:
@@ -322,7 +495,10 @@ class McpStdioClient:
     def __init__(self, name: str, command: List[str], env: Optional[Dict[str, str]] = None):
         self.name = name
         self.command = command
-        self.env = {**os.environ, **(env or {})}
+        # MCP-серверы тоже не должны видеть credentials из окружения
+        # (ALICE_TOKEN/YANDEX_TOKEN/cookies); явный env конфига разрешён.
+        self.env = sanitize_shell_env()
+        self.env.update(env or {})
         self.proc: Optional[asyncio.subprocess.Process] = None
         self._req_id = 0
         self._pending: Dict[int, asyncio.Future] = {}
@@ -520,17 +696,29 @@ async def load_tools_from_config_async(config_path: str) -> LocalToolRegistry:
         if write_root in ("", "/"):
             logger.warning(f"files.write_root={write_root!r} заменён на '~/Downloads'")
             write_root = "~/Downloads"
+        allow_sensitive = bool(fc.get("allow_sensitive_paths", False))
+        if allow_sensitive:
+            logger.warning(
+                "files.allow_sensitive_paths=true: read/list/attach/write могут "
+                "обращаться к ~/.ssh, ~/.aws, token.txt, .alice_cookies и т.п. "
+                "Это отключает защиту от эксфильтрации секретов (audit C3)."
+            )
         if fc.get("read_enabled", True):
-            reg.register(ReadFileTool(root=read_root))
+            reg.register(ReadFileTool(root=read_root, allow_sensitive=allow_sensitive))
         if fc.get("list_enabled", True):
-            reg.register(ListDirTool(root=read_root))
+            reg.register(ListDirTool(root=read_root, allow_sensitive=allow_sensitive))
         if fc.get("attach_enabled", True):
             reg.register(AttachFileTool(
                 root=read_root,
                 max_bytes=int(fc.get("attach_max_bytes", 20 * 1024 * 1024)),
+                allow_sensitive=allow_sensitive,
             ))
         if fc.get("write_enabled", True):
-            reg.register(WriteFileTool(root=write_root, max_bytes=int(fc.get("write_max_bytes", 10 * 1024 * 1024))))
+            reg.register(WriteFileTool(
+                root=write_root,
+                max_bytes=int(fc.get("write_max_bytes", 10 * 1024 * 1024)),
+                allow_sensitive=allow_sensitive,
+            ))
 
     for name, server in (cfg.get("mcpServers") or {}).items():
         cmd = [server["command"]] + list(server.get("args", []))

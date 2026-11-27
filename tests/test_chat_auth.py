@@ -87,3 +87,29 @@ def test_v1_endpoints_still_protected(monkeypatch):
     client = _build_client()
     r = client.get("/v1/models")
     assert r.status_code == 401
+
+
+def test_chat_rejects_foreign_host(monkeypatch):
+    """DNS-rebinding: чужой Host не должен приниматься loopback-сервером."""
+    monkeypatch.delenv("ALICE_API_KEY", raising=False)
+    client = _build_client()
+    r = client.post("/chat", content=b"hi",
+                    headers={"host": "attacker.example"})
+    assert r.status_code == 400
+
+
+def test_chat_rejects_foreign_browser_origin(monkeypatch):
+    monkeypatch.delenv("ALICE_API_KEY", raising=False)
+    monkeypatch.delenv("ALICE_ALLOWED_ORIGINS", raising=False)
+    client = _build_client()
+    r = client.post("/chat", content=b"hi",
+                    headers={"Origin": "https://evil.example"})
+    assert r.status_code == 403
+
+
+def test_chat_accepts_ipv6_loopback(monkeypatch):
+    """IPv6 loopback не должен ломаться о Starlette TrustedHost."""
+    monkeypatch.delenv("ALICE_API_KEY", raising=False)
+    client = _build_client()
+    r = client.post("/chat", content=b"hi", headers={"host": "[::1]:8000"})
+    assert r.status_code == 200, r.text[:200]

@@ -409,4 +409,3 @@ def test_responses_stream_first_delta_before_completion_uvicorn():
     assert delta_time_holder.get("t") is not None
     assert delta_time_holder.get("t") < delta_time_holder.get("completed", float("inf")), \
         "delta пришёл после completed"
-

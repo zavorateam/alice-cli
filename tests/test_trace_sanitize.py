@@ -27,7 +27,7 @@ def hook(tmp_path, monkeypatch):
     return mod
 
 
-REAL_UUID = "00000000000001610735911788167721"
+REAL_UUID = "deadbeefdeadbeefdeadbeefdeadbeef"
 
 
 def test_uuid_in_nested_application_redacted(hook):

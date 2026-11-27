@@ -209,6 +209,8 @@ class ExpertAgent(AliceAgent):
             #     enabled_plugin_ids=[] означает "включи стандартный набор".
             {
                 "@type": "type.googleapis.com/NAlice.TJeevesCapability",
+                # Точь-в-точь как реальный веб-клиент (снято браузерным tap):
+                # meta={}, parameters={}, state.enabled_plugin_ids=[].
                 "meta": {}, "parameters": {},
                 "state": {"enabled_plugin_ids": []},
             },

@@ -34,9 +34,60 @@ from tools.constants import (
     DEFAULT_EXPERIMENTS, DEFAULT_SUPPORTED_FEATURES, _FRAME_SEQ,
     uuid7,
 )
-from tools.parser import _parse_nsb_card, compute_delta
+from tools.parser import _parse_nsb_card, compute_delta, normalize_sources
 
 logger = logging.getLogger("alice_transport")
+
+# ── Двусторонняя отладка протокола ────────────────────────────────────────
+# ALICE_DEBUG_TAP=/path/file.jsonl — пишем каждый отправленный/принятый кадр:
+# направление, имя директивы/события, refId, ключи payload и полный JSON с
+# редактированием секретов (токены, cookies, icookie, device_id).
+_SECRET_KEYS = {
+    "authorization", "token", "access_token", "refresh_token", "cookie",
+    "cookies", "icookie", "cookie_dict", "device_id", "uuid", "session_id",
+    "client_secret", "api_key",
+}
+
+
+def _redact(value, key: str = ""):
+    if isinstance(value, dict):
+        return {k: _redact(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(v, key) for v in value]
+    if key.lower() in _SECRET_KEYS and isinstance(value, str) and value:
+        return f"<redacted:{len(value)}>"
+    if isinstance(value, str) and len(value) > 4000:
+        return value[:4000] + f"…<truncated:{len(value)}>"
+    return value
+
+
+def _tap(direction: str, data: dict) -> None:
+    path = os.environ.get("ALICE_DEBUG_TAP")
+    if not path:
+        return
+    try:
+        d = data.get("directive", {}) if isinstance(data, dict) else {}
+        header = d.get("header", {}) if isinstance(d, dict) else {}
+        ev = data.get("event", {}) if isinstance(data, dict) else {}
+        ev_header = ev.get("header", {}) if isinstance(ev, dict) else {}
+        name = header.get("name") or ev_header.get("name")
+        ref = header.get("refMessageId") or header.get("ref_message_id") or ev_header.get("messageId")
+        payload = d.get("payload", {}) if isinstance(d, dict) else {}
+        rec = {
+            "ts": datetime.now().isoformat(timespec="milliseconds"),
+            "dir": direction,
+            "name": name,
+            "ref": ref,
+            "payload_keys": sorted(payload.keys()) if isinstance(payload, dict) else [],
+            "data": _redact(data),
+        }
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    except Exception:
+        logger.debug("debug tap failed", exc_info=True)
+
 
 
 class AliceRpcClient:
@@ -162,7 +213,25 @@ class AliceWsEngine:
             logger.warning(f"{agent.id}.build_capabilities(): {e}")
             base = []
 
+        # Expert: Jeeves включён по умолчанию (её native-инструменты не
+        # отключаем). Если нужно временно убрать Jeeves, задайте
+        # ALICE_EXPERT_NATIVE_TOOLS=0. Свои Python/вычисления/графики
+        # остаются при любом значении.
         if agent.id == "expert" and base:
+            if os.environ.get("ALICE_EXPERT_NATIVE_TOOLS", "").strip().lower() in (
+                "0", "false", "no", "off",
+            ):
+                filtered = [
+                    cap for cap in base
+                    if "TJeevesCapability" not in cap.get("@type", "")
+                ]
+                if len(filtered) != len(base):
+                    logger.info(
+                        "expert: TJeevesCapability отключена (%d→%d caps) — "
+                        "tool-call идёт в текстовый контракт",
+                        len(base), len(filtered),
+                    )
+                base = filtered
             return base
 
         required_state = {
@@ -320,6 +389,7 @@ class AliceWsEngine:
         self._running_task = None
 
     async def _send_json(self, data: dict):
+        _tap("out", data)
         async with self._send_lock:
             if not self.ws or not self.is_connected:
                 raise ConnectionError("WebSocket не подключен")
@@ -653,6 +723,16 @@ class AliceWsEngine:
                     continue
 
                 data = json.loads(raw_msg)
+                _tap("in", data)
+                # Debug-канал для разбора протокола Expert/Jeeves: пишем сырые
+                # кадры в JSONL, если задан ALICE_DEBUG_FRAMES. По умолчанию off.
+                _dbg_path = os.environ.get("ALICE_DEBUG_FRAMES")
+                if _dbg_path:
+                    try:
+                        with open(_dbg_path, "a", encoding="utf-8") as _f:
+                            _f.write(json.dumps(data, ensure_ascii=False) + "\n")
+                    except OSError:
+                        pass
                 directive = data.get("directive", {})
                 header = directive.get("header", {})
                 name = header.get("name")
@@ -722,7 +802,7 @@ class AliceWsEngine:
                             ):
                                 turn.thinking_steps.append(step)
 
-                        for src in sources:
+                        for src in normalize_sources(sources):
                             if src not in turn.sources:
                                 turn.sources.append(src)
 

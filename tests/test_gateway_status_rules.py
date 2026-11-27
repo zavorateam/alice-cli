@@ -25,11 +25,14 @@ def _client():
     return catalog, TestClient(app)
 
 
-def test_implemented_not_in_models_list():
+def test_unknown_models_still_listed_with_honest_status():
     catalog, client = _client()
-    # все по умолчанию implemented → список пустой
+    # §каталог: неизвестные/непроверенные модели видны в списке со status=unknown
+    # (скрывать их нельзя — DSH picker должен их показывать и видеть состояние).
     r = client.get("/v1/models")
-    assert r.json()["data"] == []
+    data = r.json()["data"]
+    assert data
+    assert all(m["alice"]["status"] == "unknown" for m in data)
 
 
 def test_available_appears():

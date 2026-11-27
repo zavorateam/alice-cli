@@ -1,184 +1,413 @@
 # Alice CLI
 
-Неофициальный клиент и API-gateway для Яндекс Алисы. Три режима работы:
+Неофициальный клиент и сервер для Яндекс Алисы. Проект работает напрямую с
+внутренним WebSocket/RPC-протоколом Алисы и даёт четыре способа использования:
 
-- **Интерактивный CLI** — чат с поддержкой локальных инструментов, ExpertBridge, Meeseeks, вложений.
-- **MCP stdio-сервер** — интеграция с Claude Desktop, Cursor, Continue.
-- **HTTP gateway** — OpenAI-совместимый API (`/v1/models`, `/v1/chat/completions`, `/v1/responses`), совместим с официальным `openai` Python SDK.
+- интерактивный терминальный CLI;
+- локальные инструменты (shell, файлы, MCP-серверы) для tool-calling;
+- OpenAI-совместимый gateway `/v1` для внешних клиентов и DSH;
+- MCP-сервер через stdio.
 
-Работает напрямую с внутренним WebSocket/RPC-протоколом Алисы (`wss://uniproxy.alice.yandex.ru/uni.ws`), используя OAuth-токен и/или cookies пользователя.
+Проект рассчитан на **локальный запуск**: credentials передаются напрямую
+серверам Яндекса, отдельного облачного backend у проекта нет.
+
+> **Безопасность прежде всего.** CLI и gateway могут выполнять команды и читать
+> файлы от имени вашего пользователя. Не запускайте `--yolo`, не давайте доступ
+> к чужим данным и не выставляйте gateway в публичную сеть без
+> `ALICE_API_KEY` и дополнительной защиты. Подробнее — в разделе
+> [Безопасность](#безопасность).
+
+## Возможности
+
+- OAuth-токены `y0_...`, cookies или оба источника одновременно.
+- Healthcheck credentials перед запуском; автоматический device UUID.
+- Обычные и временные диалоги, переключение агентов и приложений Алисы.
+- Потоковый ответ, thinking-логи, виджеты, suggested actions, вложения.
+- Локальные инструменты: `shell`, чтение/запись файлов, лимиты и approval.
+- Expert: текстовый JSON-контракт с handshake и реальным выполнением команд.
+- MCP-сервер со статическими и динамическими `alice_ask_*` инструментами.
+- OpenAI-совместимый gateway: `/v1/models`, `/v1/chat/completions`,
+  `/v1/responses`, tool-loop, `X-Alice-Session-ID`.
+- Опциональный gateway API key (`ALICE_API_KEY`) и защита от bind не на loopback
+  без ключа.
 
 ## Требования
 
-**Python 3.9+** (нужны `str.removeprefix`, `asyncio.to_thread`).
+`Python 3.10+` (Windows, macOS, Linux).
 
 ```bash
 git clone https://github.com/zavorateam/alice-cli.git
 cd alice-cli
-python3 -m venv .venv
+python -m venv .venv
 source .venv/bin/activate
-
-# runtime
 pip install -r requirements.txt
+```
 
-# dev/tests (pytest, httpx2, openai SDK)
-pip install -r requirements-dev.txt
+Для Windows активация: `.venv\Scripts\activate`.
 
-# опционально: Playwright fallback для скачивания файлов Expert
+Опционально — Playwright для скачивания файлов Expert:
+
+```bash
 pip install -r requirements-optional.txt
 playwright install chromium
 ```
 
-Без Playwright HTTP-скачивание `get_source_file` работает, но браузерный fallback для случаев, когда сервер требует UI-клик, недоступен.
+Зависимости для разработки и тестов:
+
+```bash
+pip install -r requirements-dev.txt
+```
+
+## Быстрый старт
+
+### CLI
+
+```bash
+python alice_cli.py --token y0_...
+```
+
+Без аргументов CLI сам найдёт credentials (env, `token.txt`, `.alice_cookies`).
+Если ничего не найдено, предложит ввести токен/cookies интерактивно.
+
+```bash
+python alice_cli.py --agent pro --thinking
+python alice_cli.py --agent lavka -e -v
+```
+
+### HTTP / OpenAI gateway
+
+```bash
+python alice_server.py --http --host 127.0.0.1 --port 8000
+```
+
+Gateway слушает `127.0.0.1:8000`. Для доступа с другой машины:
+
+```bash
+export ALICE_API_KEY='длинный-случайный-секрет'
+export ALICE_TRUSTED_HOSTS='alice.example.com'
+python alice_server.py --http --host 0.0.0.0 --port 8000 \
+  --token y0_...
+```
+
+Сервер **откажется** стартовать на не-loopback адресе без `ALICE_API_KEY`.
+
+### MCP (stdio)
+
+```bash
+python alice_server.py --token y0_...
+```
+
+Без `--http` сервер работает как MCP-сервер: JSON-RPC построчно через
+stdin/stdout. Если credentials не заданы заранее, включится динамический режим:
+каждый tool-call может передать свой `auth`.
 
 ## Авторизация
 
-Два независимых источника:
+Поддерживаются два взаимозаменяемых источника и их комбинация:
 
-**OAuth-токен** (`y0_...`) — для WebSocket/RPC.
+1. **OAuth-токен** `y0_...` — для WebSocket/RPC.
+2. **Cookies** — Netscape-файл или строка `name=value; name2=value2`.
+   Нужны для части сценариев (safeclick, отдельные приложения).
+
+Если заданы оба, создаётся `auth_type="both"`: OAuth используется для
+WebSocket/RPC, cookies — там, где они нужны. Device UUID по возможности берётся
+из cookies (`alice_uuid`/`yandexuid`), чтобы устройство совпадало с браузером.
+
+### Способы передачи
+
 ```bash
+# OAuth-токен или файл с токеном
 python alice_cli.py --token y0_...
-python alice_cli.py --token ./token.txt      # файл: строка 1 = токен, строка 2 может содержать device_uuid=...
-python alice_cli.py --auth y0_...            # универсальный
-export ALICE_TOKEN=y0_...                    # или YANDEX_TOKEN
-```
+python alice_cli.py --token ./token.txt
 
-**Cookies** — для safeclick, `get_source_file`, скачивания файлов.
-```bash
+# cookies
 python alice_cli.py --cookies .alice_cookies
-export ALICE_COOKIES=./cookies.txt
-```
-Поддерживаются Netscape (из «Get cookies.txt LOCALLY») и строки `name=value; name2=value2`.
 
-**Оба одновременно** (рекомендуется):
+# универсальный источник: токен или путь к cookies
+python alice_cli.py --auth ./token.txt
+python alice_cli.py --auth .alice_cookies
+```
+
+Переменные окружения:
+
 ```bash
-python alice_cli.py --token y0_... --cookies .alice_cookies
-python alice_server.py --http --token y0_... --cookies .alice_cookies
+export ALICE_TOKEN='y0_...'
+export YANDEX_TOKEN='y0_...'
+export ALICE_COOKIES='./cookies.txt'
 ```
 
-Порядок поиска при отсутствии флагов: `ALICE_TOKEN` → `YANDEX_TOKEN` → `ALICE_COOKIES` → `token.txt` → `.alice_token` → `.alice_cookies` → `cookies.txt`.
+Порядок поиска без явных аргументов: `ALICE_TOKEN`, `YANDEX_TOKEN`,
+`ALICE_COOKIES`, затем `token.txt`, `.alice_token`, `.alice_cookies`,
+`cookies.txt`.
 
-**Важно:** при явно переданных, но невалидных `--token`/`--cookies` fallback на env/файлы отключён (`strict_explicit=True`). Ошибка видна сразу, а не через скрытую подмену.
+При сохранении токена файл пишется атомарно с правами `0600`; при загрузке
+права ужесточаются. Служебные файлы: `token.txt`, `.alice_cookies`,
+`.alice_device_uuid`, `cookies.txt` — все перечислены в `.gitignore`.
 
-Healthcheck перед стартом: `POST /gproxy/get_alice_apps` с реальными заголовками. `200` — приняты, `401/403` — отклонены, `413` — Cookie header слишком длинный.
-
-**Проверьте, что `.alice_cookies`, `token.txt`, `.alice_token`, `cookies.txt`, `.alice_device_uuid` в `.gitignore`.** Все они там по умолчанию; `.alice_device_uuid` создаётся с правами `0600`, запись атомарная.
-
-`Session_id` в cookies должен принадлежать тому же аккаунту, что OAuth-токен, иначе диалоги создаются под другим устройством и не видны в веб-интерфейсе.
+Перед работой CLI/HTTP выполняют healthcheck через RPC Алисы. HTTP 200 —
+credentials приняты; 401/403 — недействительны или отозваны. Для `POST /chat` credentials
+принимаются в `Authorization` (legacy, если `ALICE_API_KEY` не задан) или
+`X-Alice-Auth`; `/v1/*` использует credentials, загруженные при старте.
 
 ## CLI
 
 ```bash
-python alice_cli.py
-python alice_cli.py --agent lavka -e -v
-python alice_cli.py --token y0_... --cookies .alice_cookies --thinking
+python alice_cli.py [--auth AUTH] [--token TOKEN] [--cookies PATH]
+                    [--agent AGENT] [-e] [-v] [--thinking]
+                    [--tools-config PATH] [--yolo] [--no-tools]
+                    [--no-meeseeks] [--dialog-id ID]
 ```
 
-Параметры:
+| Параметр | Назначение |
+|---|---|
+| `--auth` | Токен `y0_...` или путь к токену/cookies |
+| `--token` | OAuth-токен или файл токена |
+| `--cookies` | Путь к cookies |
+| `--agent` | Начальный агент, по умолчанию `pro` |
+| `-e`, `--ephemeral` | Временная сессия; диалог удаляется при выходе |
+| `-v`, `--verbose` | Подробный лог WebSocket/RPC |
+| `--thinking` | Показывать thinking-шаги |
+| `--tools-config` | Путь к `alice_tools.json` |
+| `--yolo` | Авто-одобрение инструментов **без подтверждения** |
+| `--no-tools` | Отключить локальные инструменты |
+| `--no-meeseeks` | Отключить Meeseeks |
+| `--dialog-id` | Продолжить конкретный диалог |
 
-```
---auth AUTH           Токен, путь к токену или cookies
---token TOKEN         OAuth-токен или путь к файлу
---cookies PATH        Путь к cookies
---agent AGENT         Начальный агент (по умолчанию pro)
--e, --ephemeral       Временная сессия
--v, --verbose         INFO-логи WS/RPC в stderr
---thinking            Показывать структурированный процесс размышлений
---tools-config PATH   JSON-конфиг инструментов (по умолчанию alice_tools.json)
---no-tools            Отключить инструменты
---no-meeseeks         Отключить Meeseeks
---yolo                Авто-одобрение всех вызовов инструментов (ПО УМОЛЧАНИЮ ВЫКЛ)
---dialog-id UUID      Продолжить существующий диалог
-```
+### Команды
 
-Команды в CLI (с `/` или без):
+Команды принимаются с `/` и без него.
 
-```
-help, ?                 Справка
-list, agents            Список агентов
-agent <id>              Переключить агента
-model <id>              То же
-expert                  Переключить на Expert
-new                     Новый диалог
-dialogs                 Список диалогов с индексами [1], [2], ...
-switch                  Текущий диалог
-switch <uuid|N>         Переключиться по UUID или индексу
-ephemeral on|off        Временный режим
-clear                   Очистка экрана
-tools                   Список загруженных инструментов
-exec <cmd>              Shell-команда напрямую (обходит approval)
-attach <path>           Прикрепить файл к следующему сообщению
-meeseeks [@agent] <t>   Один изолированный саб-агент
-meeseeks-batch <t1> | <t2>  Параллельные Meeseeks
-yolo on|off             Авто-одобрение
-exit, bye, quit, q      Выход
+```text
+help, ?                  справка
+list, agents             список агентов/приложений
+agent <name>, model <name> переключить агента
+new                      новый диалог
+dialogs                  известные диалоги
+switch <id>, dialog <id> переключиться на диалог
+ephemeral on|off         временный режим
+clear                    очистить экран
+tools                    список локальных инструментов
+exec <cmd>               shell через тот же approval pipeline
+attach <path>            приложить файл к следующему сообщению
+yolo on|off              авто-одобрение
+expert <task>            запустить Expert напрямую
+meeseeks [@agent] <task> один сабагент
+meeseeks-batch <t1> | <t2> несколько сабагентов
+exit, bye, quit, q       выход
 ```
 
-## Встроенные агенты
-
-- `pro` — Pro (полные ответы, tool use, Plus)
-- `base` — Base (быстрый, повседневный)
-- `expert` — Expert с длинными рассуждениями, trial ~5/24ч
-- `deep_research` — автономный веб-поиск
-- `best_price` — поиск лучших цен
-- `legal` — юридические консультации
-- `taxi` / `lavka` / `market` / `gas` — Яндекс-приложения
-
-Динамические Alice Apps добавляются из RPC `get_alice_apps`, отображаются в CLI по UUID и описанию.
+После ответа suggested actions можно выбрать номером: выбранный payload
+уйдёт как `suggested_input`.
 
 ## Локальные инструменты
 
-Конфиг `alice_tools.json` (пример — `alice_tools.example.json`):
+Инструменты читают конфиг `alice_tools.json` (пример —
+`alice_tools.example.json`). Это **не sandbox**: ограничения best-effort,
+рассчитанные на доверенный локальный запуск.
 
 ```json
 {
   "shell": {
     "enabled": true,
-    "strict": false,
-    "blocked_commands": ["rm", "sudo", "dd", "systemctl"],
+    "strict": true,
+    "blocked_commands": ["rm", "mv", "sudo", "dd", "mkfs", "chmod"],
     "working_directory": "/tmp",
     "timeout_sec": 60
   },
   "files": {
-    "root": "~",
-    "write_root": "~/Downloads",
+    "root": "~/Documents",
     "read_enabled": true,
     "write_enabled": true,
-    "attach_enabled": true,
-    "attach_max_bytes": 20971520,
-    "write_max_bytes": 10485760
-  },
-  "meeseeks": {"enabled": true, "max_depth": 3, "max_concurrent": 5},
-  "mcpServers": {
-    "fetch": {"command": "uvx", "args": ["mcp-server-fetch"]}
+    "write_root": "~/Downloads",
+    "write_max_bytes": 10485760,
+    "allow_sensitive_paths": false
   }
 }
 ```
 
-- `files.root` по умолчанию `"~"`. **Не** `"/"` — вся ФС не открывается случайно. Если нужен `/`, задайте явно (будет `warning` в логе).
-- `files.write_root` — jail для `write_file` (по умолчанию `~/Downloads`).
-- `shell.strict=false` — пайпы и `&&`; `blocked_commands` по первым токенам — **не security boundary**. Warning в логе.
-- Каждый вызов инструмента требует `y/N`, кроме `--yolo`/`yolo on`. `--yolo` по умолчанию **выключен**.
+- `shell.strict=true` — без `shell=True`, без пайпов/`;`/`&&`, опциональный
+  whitelist, таймаут и kill process group.
+- `strict=false` — пайпы разрешены, опасное блокируется по первому токену
+  команды (`;`, `|`, `&&`, `||`).
+- `files.root` / `write_root` — чтение и запись только внутри этих каталогов;
+  запись вне `write_root` отклоняется.
+- Сенситивные пути (`.ssh`, `.env`, `.alice_cookies`, `token.txt`, key-файлы и
+  т.п.) блокируются, если явно не разрешены `allow_sensitive_paths=true`.
+- Дочерний shell получает очищенное окружение: `ALICE_TOKEN`, `YANDEX_TOKEN`,
+  cookie-переменные и прочие секреты не наследуются.
+- Вывод ограничен по размеру; таймаут убивает всю process group.
+- Опасные инструменты требуют approval. Без approver вызов получает
+  `denied="approval_unavailable"` (fail-closed), а не выполняется молча.
 
-## MCP stdio
+`--yolo` (или `yolo on`) отключает подтверждения — используйте только в
+изолированной среде и с понятными данными.
 
-```bash
-python alice_server.py                       # dynamic mode, без creds
-python alice_server.py --token y0_... --cookies .alice_cookies
+## Expert
+
+`alice-expert` поддерживает два режима: нативные инструменты Jeeves и текстовый
+JSON-контракт, который исполняет локальная обёртка. Второй режим нужен, когда
+Expert должна работать с вашей машиной.
+
+Контракт:
+
+1. Первым сообщением идёт согласование формата (handshake).
+2. Только после согласия отправляется задача.
+3. Expert возвращает строку-описание и JSON:
+
+```json
+{"tool": "bash", "args": {"command": "uname -s", "description": "ОС"}}
 ```
 
-stdout — только JSON-RPC, stderr — логи. `initialize`, `notifications/initialized` (без ответа), `tools/list`, `tools/call`, `ping`, `-32601` для неизвестных методов.
+4. Обёртка реально исполняет вызов и присылает:
 
-Инструменты:
-- `alice_ask_<agent_id>` — `message` (str), `dialog_id` (str), `auth` (str). `auth` — OAuth или путь к cookies; сервер создаёт временный `AliceAgentManager` с TTL/MAX-кэшем.
-- `alice_click_action` — `action_text`, `dialog_id`, `auth`.
+```text
+shell вернул:
 
-Пример `claude_desktop_config.json`:
+<stdout>
+exit_code: 0
+stderr: (пусто)
+```
+
+Если команда шла с `2>/dev/null` и stderr пуст, выводится явное
+`stderr: (подавлен командой 2>/dev/null)` — чтобы подавление ошибок не было
+незаметным. Ошибка выполнения всегда видна как `error: ...`, а не `(пусто)`.
+
+Лимиты и особенности:
+
+- квота Expert ограничена (примерно 5 запросов/24 ч на аккаунт);
+- длинные задачи идут дольше 60 с — для MCP/gateway это учтено отдельным
+  timeout;
+- если инструмента нет в списке `ДОСТУПНЫЕ TOOLS`, Expert не должен его
+  выдумывать;
+- handshake обязателен: без него задача не считается установленным контрактом.
+
+## Встроенные агенты
+
+В репозитории есть реализации: `pro`, `base`, `taxi`, `lavka`, `market`, `gas`,
+`legal`, `best_price`, `deep_research`. Сервер динамически получает Alice Apps
+через RPC и регистрирует их как внешние приложения, поэтому фактический список
+может меняться без изменения README; смотрите `list`/`agents` в CLI.
+
+## HTTP API и OpenAI gateway
+
+Запуск:
+
+```bash
+python alice_server.py --http --host 127.0.0.1 --port 8000
+```
+
+Параметры сервера:
+
+```text
+--auth AUTH        универсальный источник авторизации
+--token TOKEN      OAuth-токен или файл токена
+--cookies PATH     cookies
+--http             HTTP API вместо MCP stdio
+--host HOST        по умолчанию 127.0.0.1
+--port PORT        по умолчанию 8000
+-v, --verbose      подробный лог
+--thinking         thinking-логи
+```
+
+### Аутентификация gateway
+
+Если задан `ALICE_API_KEY`, все `/v1/*` и `POST /chat` требуют:
+
+```http
+Authorization: Bearer <ALICE_API_KEY>
+```
+
+При этом Alice credentials для `POST /chat` передаются отдельно, в
+`X-Alice-Auth` (не в `Authorization`); `/v1/*` использует серверные
+credentials. Сравнение ключа — `hmac.compare_digest`.
+
+Если `ALICE_API_KEY` не задан, gateway работает без своей аутентификации и
+рассчитан только на loopback. Bind на не-loopback без ключа запрещён на старте.
+
+### Модели
+
+```bash
+curl -s http://127.0.0.1:8000/v1/models
+```
+
+Доступные id: `alice-pro`, `alice-base`, `alice-expert`,
+`alice-deep-research`, `alice-best-price`, `alice-taxi`, `alice-lavka`,
+`alice-market`, `alice-legal`, `alice-gas`, `alice-troika`, `alice-steam`.
+
+Статус моделей динамический. Если Алиса деградирует (например, `Base -> Pro`),
+gateway по умолчанию добавляет в ответ честное уведомление. Отключить:
+`ALICE_SHOW_DEGRADED=0`. Диагностика: `GET /v1/models/diagnostics`.
+
+### `POST /v1/chat/completions`
+
+OpenAI-совместимый Chat Completions:
+
+```bash
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"alice-base","messages":[{"role":"user","content":"Привет"}]}'
+```
+
+Поддерживается:
+
+- `tools` / `tool_calls` — tool-loop: gateway валидирует аргументы и
+  возвращает `tool_calls` клиенту; исполняет их клиент (например, DSH);
+- `stream=true`, `stream_options.include_usage`;
+- `tool_choice` (`auto`, `none`, `required`, конкретная функция);
+- `X-Alice-Session-ID` или `metadata.session_id` — изоляция диалогов,
+  особенно для параллельных сабагентов;
+- `max_tokens`/`max_completion_tokens` валидируются, но не применяются:
+  upstream API Алисы не поддерживает лимит длины.
+
+### `POST /v1/responses`
+
+Responses API: `input`/`instructions`, output items `message` и
+`function_call`, `previous_response_id`, `store`. Response ID хранится в
+LRU+TTL (по умолчанию 1 час / 256 записей), поэтому продолжение работает в
+пределах этого окна.
+
+### `POST /chat`
+
+Простой текстовый endpoint:
+
+```bash
+curl -X POST http://127.0.0.1:8000/chat \
+  -H 'Content-Type: text/plain; charset=utf-8' \
+  -H 'X-Alice-Auth: y0_...' \
+  --data 'Привет, Алиса!'
+```
+
+Возвращает `text/plain`. При заданном `ALICE_API_KEY` дополнительно нужен
+`Authorization: Bearer ...`. Коды: `200`, `401` (нет/невалидные credentials),
+`500` (Алиса не вернула финальный ответ).
+
+### Ошибки
+
+Формат ошибок OpenAI-совместимый:
+
+```json
+{"error": {"message": "...", "type": "invalid_request_error"}}
+```
+
+Основные коды: `400` (невалидный JSON/параметры), `401` (API key),
+`404` (модель), `409` (конфликт сессии), `502` (handshake Expert),
+`503` (модель не проверена/недоступна).
+
+## MCP
+
+Без `--http` `alice_server.py` — MCP-сервер через stdio.
+
+```bash
+python alice_server.py --token y0_...
+```
+
+Пример конфигурации клиента:
+
 ```json
 {
   "mcpServers": {
     "alice": {
-      "command": "python3",
+      "command": "python",
       "args": ["/path/to/alice-cli/alice_server.py"],
       "env": {"ALICE_TOKEN": "y0_..."}
     }
@@ -186,194 +415,152 @@ stdout — только JSON-RPC, stderr — логи. `initialize`, `notificati
 }
 ```
 
-При EOF в `run_stdio` все кэшированные `AliceAgentManager` (и их WS-соединения, ephemeral-диалоги) закрываются через `_shutdown_all()`.
+Инструменты:
 
-## HTTP gateway
+- `alice_ask_<service>` — запрос к конкретному агенту/приложению;
+- `alice_click_action` — выбрать suggested action.
 
-```bash
-python alice_server.py --http --port 8000
-python alice_server.py --http --port 8000 --token y0_... --cookies .alice_cookies
+Параметры `alice_ask_*`: `message` (обязательный), `dialog_id`, `auth`.
+Без `dialog_id` используется автоматический диалог этого сервиса; разные
+сервисы не делят один диалог. `auth` позволяет вызывать чужой аккаунт, не
+меняя серверные credentials.
+
+Результат — JSON в MCP text content: `dialog_id`, `text`, `thinking_steps`,
+`widgets`, `suggested_actions`.
+
+## DSH
+
+Alias-модели gateway можно использовать в DSH как OpenAI-совместимый провайдер.
+Для сабагентов разрешены, например:
+
+```yaml
+subagent-model-selection-settings:
+  allowedModels:
+    - alice-gateway/alice-base
+    - alice-gateway/alice-pro
+    - alice-gateway/alice-expert
 ```
 
-По умолчанию `127.0.0.1:8000`. Для внешнего bind используйте reverse-proxy с собственной аутентификацией; OAuth Яндекса клиенту не передаётся.
+Особенности:
 
-### `POST /chat` (legacy, text/plain)
-
-```bash
-curl -X POST http://127.0.0.1:8000/chat \
-  -H 'Authorization: y0_...' \
-  --data 'Привет, Алиса!'
-```
-При `Authorization` создаётся временный manager, закрывается в `finally`.
-
-### `GET /v1/models`
-
-OpenAI-совместимый каталог. Возвращает **только** `available` и `degraded` модели.
-
-### `GET /v1/models/{id}`
-
-Детали одной модели, включая `implemented`/`unknown` (для отладки). В `/v1/models` (список) такие не публикуются.
-
-### `GET /v1/models/diagnostics`
-
-Полный инвентарь: `status` (`implemented`/`unknown`/`available`/`degraded`/`unavailable`), `effective_mode`, `effective_preset`, `reason`, `last_checked`, `elapsed_ms`, `trial_left`, `trial_limit`.
-
-### `POST /v1/chat/completions`
-
-```bash
-curl -X POST http://127.0.0.1:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -H 'X-Alice-Session-ID: my-1' \
-  -d '{"model":"alice-base","messages":[{"role":"user","content":"Привет"}],"stream":true}'
-```
-
-Поддерживается:
-- `messages` с ролями `system`/`developer`/`user`/`assistant`/`tool`;
-- `assistant.tool_calls` + `tool.tool_call_id` (полный continuation после результата инструмента);
-- `stream: true` — `chat.completion.chunk` с дельтами, `finish_reason`, `[DONE]`;
-- `tools` — определения функций (OpenAI формат), возвращаются как `tool_calls` с `id`, `type: "function"`, `function.name`, `function.arguments`;
-- `tool_choice`: `auto` (по умолчанию), `none`, `required`, `{"type":"function","function":{"name":"..."}}`;
-- `parallel_tool_calls`: `true`/`false` — при `false` и >1 вызовах возвращается 400 (non-stream) или SSE error (stream);
-- `stream_options.include_usage: true` — финальный chunk с `usage: null`;
-- `X-Alice-Session-ID` — изоляция истории.
-
-**Сервер не исполняет инструменты**, переданные клиентом. Вызовы возвращаются клиенту (OpenCode, DeepSeek Harness, Cursor, Continue и т.д.), клиент исполняет и возвращает `tool` результат следующим сообщением.
-
-**`tool_choice: "required"`** — один bounded retry (не более), если модель не вызвала инструмент. Если после retry вызова нет → `422 tool_choice_required_no_call`. Это не абсолютная гарантия модели, но контракт OpenAI-клиента при `required` соблюдается настолько, насколько позволяет протокол Алисы.
-
-### `POST /v1/responses`
-
-Responses API (новый формат OpenAI):
-```bash
-curl -X POST http://127.0.0.1:8000/v1/responses \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"alice-base","input":"Привет"}'
-```
-
-Поддерживается:
-- `input` как `str` или `list` items (`message`, `function_call_output`);
-- `instructions` — уходит как `[system]` в prompt;
-- `tools` — Responses-формат (`{"type":"function","name","parameters"}`) и Chat-формат (`{"type":"function","function":{...}}`);
-- `output` содержит `message` (с `output_text`) и `function_call` items (`call_id`, `name`, `arguments`);
-- `stream: true` — события `response.created` → `output_item.added` → `output_text.delta` / `function_call_arguments.done` → `output_text.done` → `output_item.done` → `response.completed`;
-- `previous_response_id` — реальная поддержка: response_id хранится в LRU+TTL (`ResponseStore`, TTL 1ч, 256 записей), продолжение идёт в тот же dialog_id; если ID не найден или истёк → `400 previous_response_not_found`;
-- `store: false` — response_id не сохраняется (нельзя использовать в `previous_response_id`);
-- `response_format`: `{"type":"text"}` no-op, `{"type":"json_object"}` → инструкция «valid JSON only» в prompt, `{"type":"json_schema","json_schema":{...}}` → schema + `strict` в prompt. Неизвестный тип → 400.
-
-**Не поддерживается (возвращается ошибка или игнорируется):**
-- `usage` — всегда `null` (у Алисы нет token counting). `null` лучше, чем фиктивное число.
-- `response_format` с json_schema **не валидирует** ответ по схеме на сервере — только инструктирует модель. Клиент должен сам валидировать.
-- `reasoning`, `truncation`, `background`, `prompt` — игнорируются.
-- `previous_response_id` не хранит полную историю на сервере — только dialog_id; история диалога живёт в `AliceAgentManager`, не в gateway.
-
-### Сессии
-
-- Без `X-Alice-Session-ID` каждый запрос = новая сессия (uuid4) с ephemeral dialog_id. TTL 1ч, MAX 128, вытеснение LRU среди **неактивных**. Если все заняты — `500` с сообщением о capacity (backpressure, а не повреждение).
-- С `X-Alice-Session-ID` — стабильная история в пределах сессии.
-- Активные сессии (`_active > 0`) **не вытесняются** ни по TTL, ни по MAX.
-
-### OpenAI Python SDK
-
-```python
-from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="any")
-
-# Chat
-r = client.chat.completions.create(
-    model="alice-base",
-    messages=[{"role": "user", "content": "Привет"}],
-)
-
-# Stream
-for chunk in client.chat.completions.create(
-    model="alice-base",
-    messages=[{"role": "user", "content": "Привет"}],
-    stream=True,
-):
-    print(chunk.choices[0].delta.content or "", end="")
-
-# Tools
-r = client.chat.completions.create(
-    model="alice-base",
-    messages=[{"role": "user", "content": "погода в Москве?"}],
-    tools=[{"type": "function", "function": {
-        "name": "get_weather",
-        "parameters": {"type": "object",
-                       "properties": {"city": {"type": "string"}}},
-    }}],
-)
-if r.choices[0].finish_reason == "tool_calls":
-    tc = r.choices[0].message.tool_calls[0]
-    # клиент исполняет инструмент, затем:
-    r2 = client.chat.completions.create(
-        model="alice-base",
-        messages=[
-            {"role": "user", "content": "погода в Москве?"},
-            {"role": "assistant", "content": None, "tool_calls": [tc]},
-            {"role": "tool", "tool_call_id": tc.id, "content": '{"temp":5}'},
-        ],
-        tools=[...],
-    )
-
-# Responses
-r = client.responses.create(model="alice-base", input="Привет")
-print(r.output_text)
-```
-
-SDK-integration проверяется тестами `tests/test_openai_sdk_integration.py` (10 сценариев) против реального uvicorn-сервера.
+- gateway отправляет Алисе компактный каталог
+  (`name(args): описание`), а не полные JSON Schema — иначе на 100+ tools
+  prompt раздувается и модель теряет задачу;
+- для Expert каждый сабагент должен иметь свой `X-Alice-Session-ID`, иначе
+  параллельные задачи с одинаковым текстом могут сойтись в один диалог;
+- MCP tool-call timeout в DSH по умолчанию 60 с; для длинных Expert-задач
+  увеличьте `toolCallTimeoutMs` (например, до `600000`).
 
 ## Архитектура
 
-```
-alice_auth.py        credentials, cookies/token parsing, atomic write 0600, healthcheck
-alice_server.py      lifecycle, create_curl_http_app, main_async, main (230 строк)
-alice_cli.py         интерактивный CLI
-tool_bridge.py, expert_bridge.py, expert_browser.py, meeseeks.py, local_tools.py
-agents/              встроенные агенты + registry (auto_discover по требованию)
-
-tools/
-  constants.py       протокол, uuid7
-  parser.py          _parse_nsb_card, compute_delta, parse_rich_uicard
-  effective.py       normalize_effective_mode, EffectiveMode
-  transport.py       AliceRpcClient, AliceWsEngine (listener, supervisor, delta, upload)
-  manager.py         GenericAppAgent, AliceAgentManager, ChatSession, SessionRegistry,
-                     AliceMcpServer
-  gateway.py         ModelCatalog, ResponseStore, /v1/*, _flatten_messages,
-                     _extract_tool_calls, _inject_tool_instructions,
-                     _validate_tool_request, _validate_response_format
+```text
+alice_cli.py        интерактивный CLI
+alice_server.py     WebSocket/RPC клиент, FastAPI, MCP stdio
+alice_auth.py       OAuth/cookies, device UUID, healthcheck, права файлов
+agents/             встроенные агенты и registry
+tool_contract.py    единый парсер/формат tool-call (CLI/gateway/Expert)
+tool_bridge.py      исполнение tools с approval
+local_tools.py      shell/files/meeseeks/MCP tools
+tools/gateway.py    OpenAI gateway, модели, сессии, tool-loop
+expert_prompt.py    контракт Expert и формат результата
+expert_bridge.py    цикл handshake/task/observation для Expert
+tools/transport.py  WebSocket/RPC транспорт и capabilities
+tests/              pytest
+docs/               отчёты о проверках и известных ограничениях
 ```
 
-`tools/*` **не импортирует** `alice_server` — циклов нет. `alice_server` реэкспортирует публичные классы для обратной совместимости.
-
-**Протокол:**
-- WebSocket: `SynchronizeState` → `ClientSubscriptionState` → `TextInput` → `VinsResponse`/`DeferredAliceResponse`. `DeferredAliceResponse` нормализуется через `compute_delta` (снимок/дельта/регресс/идентичный кадр).
-- RPC: `/gproxy/get_alice_apps`, `/dialog/list`, `/dialog/read_dialog`, `/dialog/remove_dialog`.
-
-`VinsResponse` нормализуется через `normalize_effective_mode`: top → nested → legacy → inline. `trial_state` обновляет `expert_trial_left/limit`. Поздние `VinsResponse` (после `finally` в `send_text_input`) игнорируются — не создают state.
+Транспорт: WebSocket `wss://uniproxy.alice.yandex.ru/uni.ws`, RPC
+`https://rpc.alice.yandex.ru`. Используются внутренние, непубличные интерфейсы
+Яндекса; они могут меняться без предупреждения.
 
 ## Тесты
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q tests/
+.venv/bin/python -m pytest tests -q
+git diff --check
 ```
 
-Обычные тесты не требуют credentials и работают на фикстурах (`tests/fixtures/vins_*.json`, `deferred_*.json`) и fake-транспорте. SDK-integration тесты (`tests/test_openai_sdk_integration.py`) поднимают реальный uvicorn на свободном порту и проверяют через официальный `openai` SDK.
+Актуальный прогон: **503 passed**.
 
-Live-тесты против настоящей Алисы не входят в обычный набор. Для них нужны рабочие credentials, отдельный профиль и разрешение.
+## Безопасность
 
-## Известные ограничения
+Этот раздел — обязательный минимум, а не «галочка».
 
-- **Pro → Base**: сервер Алисы может деградировать Pro в Base. `/v1/models/diagnostics` показывает `degraded`, `effective_mode: "Base"`. Не выдаём за подтверждённый Pro.
-- **Expert trial ~5 запросов/24ч**. `/v1/models` не запускает healthcheck Expert чаще раза в сутки.
-- **`usage` всегда `null`** — у Алисы нет token counting, фиктивное число было бы хуже.
-- **`response_format: json_schema` не валидирует ответ** — только инструктирует модель. Клиент должен валидировать сам.
-- **`tool_choice: "required"`** — bounded retry, но не абсолютная гарантия. Протокол Алисы не гарантирует вызов даже при явной инструкции.
-- **`previous_response_id`** хранит только `dialog_id`, не полную историю. История живёт в `AliceAgentManager`.
-- **Cookies нужны для safeclick и `get_source_file`** — операции «нажать кнопку в карточке» и «скачать файл» часто не работают только с OAuth.
-- **`agents/lavka.py::_fetch_products`** — async через aiohttp, но реальный `productIds` от Лавки для проверки не предоставлялся.
-- **Playwright** — опционален (`requirements-optional.txt`), без него fallback для скачивания файлов Expert недоступен.
+### Секреты и git
 
-## Лицензия
+- `token.txt`, `.alice_cookies`, `.alice_token`, `.alice_device_uuid`,
+  `cookies.txt`, `alice_tools.json` не должны попадать в git; они в
+  `.gitignore`.
+- Перед push проверьте:
 
-См. `LICENSE`. Проект не является официальным клиентом Яндекса. Пользователь самостоятельно проверяет применимые условия использования сервисов Яндекса.
+```bash
+git status --short
+git ls-files | grep -Ei 'token|cookie|secret|\.env|alice_tools'
+git grep -nE 'y0_[A-Za-z0-9_-]{20,}|Session_id=[A-Za-z0-9._-]{20,}' HEAD
+git grep -nE '[0-9a-f]{32}|[0-9]{15,}' HEAD   # device UUID / Yandex UID
+```
+
+- Токены/cookies дают доступ к аккаунту. Не вставляйте их в issue, логи,
+  скриншоты и сообщения агентам.
+- Файлы credentials должны иметь права `0600`; проект ужесточает их при
+  загрузке, но проверьте вручную: `stat -c '%a %n' token.txt .alice_cookies`.
+
+### Локальный запуск и агент
+
+- CLI/gateway выполняют инструменты **с правами вашего пользователя**. Это не
+  контейнер и не sandbox.
+- По умолчанию approval включён; `--yolo` его отключает. Не используйте
+  `--yolo` на машине с чувствительными данными.
+- `shell.strict`, blocklist, `write_root` и denylist сенситивных путей —
+  best-effort защита. Они не заменяют отдельного пользователя/контейнера.
+- Дочерние процессы получают очищенное окружение, но файлы, доступные
+  пользователю, остаются доступны. Для работы с чужими данными запускайте
+  проект в отдельном пользователе/контейнере.
+- Скачивание и вложения проверяются по размеру/пути; не открывайте
+  скачанные файлы автоматически.
+
+### Gateway в сети
+
+- По умолчанию только `127.0.0.1`.
+- Bind на `0.0.0.0` без `ALICE_API_KEY` запрещён на старте.
+- По умолчанию принимаются только loopback-Host'ы (`127.0.0.1`, `localhost`,
+  `::1`); чужой `Host` (DNS-rebinding) отклоняется. Для нестандартного
+  host/прокси задайте `ALICE_TRUSTED_HOSTS` (через запятую).
+- Браузерные cross-origin запросы отклоняются; `ALICE_ALLOWED_ORIGINS`
+  (через запятую) задаёт белый список Origin, но CORS-заголовки этим не
+  добавляются — для браузерного UI нужен CORS/reverse proxy.
+- `ALICE_API_KEY` — только Bearer-ключ gateway; он не заменяет TLS,
+  rate limiting и сетевые ACL. Для внешнего доступа ставьте reverse proxy
+  с TLS и аутентификацией.
+- Не передавайте Alice credentials в `Authorization`, если задан
+  `ALICE_API_KEY`: для `POST /chat` есть `X-Alice-Auth`.
+- Логи не должны содержать токены/cookies; не включайте `-v`/debug в
+  публичном окружении без контроля доступа к логам.
+
+### Что делать при утечке
+
+1. Отозвать OAuth-токен и сменить cookies/пароль аккаунта Яндекса.
+2. Удалить секрет из рабочей копии и из истории git (не только из HEAD).
+3. Проверить логи gateway/прокси на использование скомпрометированных
+   credentials.
+4. Перевыпустить `ALICE_API_KEY`, если он был в утечке.
+
+## Ограничения
+
+- Проект использует внутренние интерфейсы Алисы; возможны поломки при
+  изменениях на стороне Яндекса.
+- Список приложений динамический; часть приложений может быть недоступна в
+  текущем аккаунте/регионе.
+- Expert имеет квоту и может деградировать/отказывать; handshake обязателен.
+- `alice-base` может фактически обслуживаться `Pro` — gateway показывает это
+  честно.
+- `max_tokens` не применяется upstream-ом.
+- MCP/gateway не являются sandbox; безопасность данных — ответственность
+  владельца машины и deploy-окружения.
+
+## Лицензия и использование
+
+Перед использованием проверьте применимые условия сервисов Яндекса.
+Репозиторий не является официальным клиентом Яндекса и не утверждает наличие
+поддержки со стороны Яндекса.

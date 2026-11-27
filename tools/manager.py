@@ -13,8 +13,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import re
 import sys
 import uuid as _uuid
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple
@@ -455,6 +457,45 @@ class SessionRegistry:
 
 
 
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+_TRANSLIT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+
+
+def _slugify_agent_name(text: str) -> str:
+    lowered = (text or "").lower()
+    latin = "".join(_TRANSLIT.get(ch, ch) for ch in lowered)
+    slug = re.sub(r"[^a-z0-9]+", "_", latin).strip("_")
+    return slug[:48]
+
+
+def _agent_tool_suffix(agent: AliceAgent) -> str:
+    """Читаемый MCP-суффикс имени инструмента для агента.
+
+    Статические агенты (`gas`, `best_price`, ...) сохраняют свой id.
+    Динамические приложения из `get_alice_apps` имеют UUID-id — для них
+    берём транслит имени приложения («Тройка» → `troika`), иначе модель
+    видит `alice_ask_38add4b2-...` и не может выбрать инструмент.
+    """
+    raw_id = (agent.id or "").strip()
+    if raw_id and not _UUID_RE.match(raw_id):
+        slug = re.sub(r"[^a-zA-Z0-9_]+", "_", raw_id).strip("_").lower()
+        return slug or "agent"
+    slug = _slugify_agent_name(agent.name or "")
+    if slug:
+        return slug
+    return "app_" + hashlib.sha1(raw_id.encode("utf-8")).hexdigest()[:8]
+
+
 class AliceMcpServer:
     """MCP stdio JSON-RPC сервер + кэш per-auth AliceAgentManager.
 
@@ -512,33 +553,80 @@ class AliceMcpServer:
             for a in list(self._managers_cache.keys()):
                 await self._close_one_locked(a)
 
+    def _tool_index(self) -> Dict[str, str]:
+        """Читаемый суффикс инструмента → agent.id. Коллизии разрешаются хешем."""
+        index: Dict[str, str] = {}
+        for agent in registry.list_all():
+            base = _agent_tool_suffix(agent)
+            name = base
+            if name in index and index[name] != agent.id:
+                digest = hashlib.sha1((agent.id or "").encode("utf-8")).hexdigest()[:6]
+                name = f"{base}_{digest}"
+            index[name] = agent.id
+        return index
+
     def _get_tools_definition(self) -> List[Dict[str, Any]]:
         tools = []
-        for a in registry.list_all():
+        for suffix, agent_id in self._tool_index().items():
+            agent = registry.get(agent_id)
+            kind = "приложение" if getattr(agent, "type", "") == "app" else "агент"
+            purpose = (agent.description or "").strip() or "ответы этого сервиса Алисы"
             tools.append({
-                "name": f"alice_ask_{a.id}",
-                "description": f"Сервис '{a.name}'. {a.description}",
+                "name": f"alice_ask_{suffix}",
+                "description": (
+                    f"Yandex Alice, {kind} «{agent.name}»: {purpose}. "
+                    "Вызывай, когда нужен именно этот сервис Алисы, а не обычный чат."
+                ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "message": {"type": "string"},
-                        "dialog_id": {"type": "string"},
-                        "auth": {"type": "string"},
+                        "message": {
+                            "type": "string",
+                            "description": "Запрос пользователя на русском языке в свободной форме.",
+                        },
+                        "dialog_id": {
+                            "type": "string",
+                            "description": (
+                                "UUID существующего диалога Алисы, чтобы продолжить именно его. "
+                                "Не передавай, чтобы продолжить автоматический диалог этого сервиса."
+                            ),
+                        },
+                        "auth": {
+                            "type": "string",
+                            "description": (
+                                "OAuth-токен или cookies чужого аккаунта. "
+                                "Опусти, чтобы использовать аккаунт сервера."
+                            ),
+                        },
                     },
                     "required": ["message"],
+                    "additionalProperties": False,
                 },
             })
         tools.append({
             "name": "alice_click_action",
-            "description": "Выбрать вариант ответа, кнопку, адрес или тариф",
+            "description": (
+                "Продолжить диалог Алисы, выбрав предложенный вариант ответа, "
+                "кнопку, адрес или тариф из предыдущего ответа."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action_text": {"type": "string"},
-                    "dialog_id": {"type": "string"},
-                    "auth": {"type": "string"},
+                    "action_text": {
+                        "type": "string",
+                        "description": "Текст варианта из suggested_actions предыдущего ответа.",
+                    },
+                    "dialog_id": {
+                        "type": "string",
+                        "description": "UUID диалога Алисы, в котором был предложен вариант.",
+                    },
+                    "auth": {
+                        "type": "string",
+                        "description": "OAuth-токен или cookies чужого аккаунта. Опусти для аккаунта сервера.",
+                    },
                 },
                 "required": ["action_text"],
+                "additionalProperties": False,
             },
         })
         return tools
@@ -580,15 +668,38 @@ class AliceMcpServer:
             return self.manager, None
         return None, "Авторизация не настроена."
 
+    async def _agent_default_dialog(self, mgr: AliceAgentManager, agent_id: str) -> str:
+        """Один автоматический диалог на сервис, чтобы контексты не смешивались.
+
+        Раньше все `alice_ask_*` без dialog_id писали в общий
+        `manager.active_dialog_id`: ответ Маркета мог ссылаться на товар из
+        предыдущего запроса «Найти дешевле». Теперь у каждого агента свой
+        ephemeral-диалог (удаляется в manager.shutdown).
+        """
+        cache = getattr(mgr, "_mcp_agent_dialogs", None)
+        if cache is None:
+            cache = {}
+            setattr(mgr, "_mcp_agent_dialogs", cache)
+        did = cache.get(agent_id)
+        if not did:
+            did = await mgr.create_new_dialog(agent_id, is_ephemeral=True)
+            cache[agent_id] = did
+        return did
+
     async def handle_tool_call(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         mgr, err = await self._get_manager_for_call(arguments.get("auth"))
         if err or not mgr:
             return {"isError": True, "content": [{"type": "text", "text": f"[Ошибка]: {err}"}]}
 
         if tool_name.startswith("alice_ask_"):
-            agent_id = tool_name[len("alice_ask_"):]
+            suffix = tool_name[len("alice_ask_"):]
+            # Новые читаемые имена (troika/steam) + обратная совместимость
+            # со старыми UUID-именами инструментов.
+            agent_id = self._tool_index().get(suffix, suffix)
             msg = arguments.get("message", "")
             did = arguments.get("dialog_id")
+            if not did:
+                did = await self._agent_default_dialog(mgr, agent_id)
             final_turn = None
             async for turn in mgr.send_message(msg, agent_id=agent_id, dialog_id=did):
                 final_turn = turn
@@ -653,6 +764,14 @@ class AliceMcpServer:
                             "protocolVersion": "2024-11-05",
                             "capabilities": {"tools": {}},
                             "serverInfo": {"name": "yandex-alice-server", "version": "4.6.0"},
+                            "instructions": (
+                                "Неофициальный клиент Яндекс Алисы. Инструменты alice_ask_<service> "
+                                "вызывают конкретный сервис Алисы (обычный чат, Эксперт, Deep Research, "
+                                "Маркет, Лавка, Такси, АЗС, Нейроюрист, Поиск дешевле и приложения Тройка/Steam). "
+                                "message — запрос на русском; dialog_id — только чтобы продолжить явно "
+                                "указанный диалог; без dialog_id сервис продолжает свой автоматический диалог. "
+                                "alice_click_action продолжает диалог выбором предложенного варианта."
+                            ),
                         }}
                     elif method == "notifications/initialized":
                         continue

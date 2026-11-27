@@ -74,7 +74,11 @@ def test_new_v1_chat_completions_works():
     assert r.status_code == 200, f"got {r.status_code}: {r.text[:500]}"
     body = r.json()
     assert body["object"] == "chat.completion"
-    assert body["choices"][0]["message"]["content"] == "echo:hi"
+    content = body["choices"][0]["message"]["content"]
+    # Gateway передаёт Алисе структурированный промпт (system frames +
+    # <user_query>), поэтому проверяем, что задача дошла и ответ сформирован.
+    assert content.startswith("echo:")
+    assert "<user_query>" in content and "hi" in content
     assert body["choices"][0]["finish_reason"] == "stop"
 
 
@@ -116,4 +120,6 @@ def test_stream_end_to_end():
         d = obj["choices"][0]["delta"]
         if "content" in d and d["content"]:
             deltas.append(d["content"])
-    assert "".join(deltas) == "echo:hi"
+    text = "".join(deltas)
+    assert text.startswith("echo:")
+    assert "<user_query>" in text and "hi" in text
