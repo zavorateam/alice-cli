@@ -161,7 +161,10 @@ def test_expert_returns_native_text_plus_tool_calls_in_one_turn():
     assert "ЧТО ОТ ТЕБЯ НУЖНО" in session.prompts[0]
     assert "у тебя нет к ним" in session.prompts[0]
     assert "Ответь одним словом: Ок." in session.prompts[0]
-    assert session.prompts[1] == TASK
+    assert session.prompts[1].startswith(TASK)
+    assert "Напоминание: команды выполняет мой процесс" in session.prompts[1]
+    assert "bash" in session.prompts[1]
+    assert "начни с JSON-вызова" in session.prompts[1]
     assert "<system_instructions>" not in session.prompts[1]
     assert "СЕЙЧАС ВЫПОЛНИ ЗАДАЧУ" not in session.prompts[1]
     assert body["alice"]["status"] == "available"
@@ -199,8 +202,10 @@ def test_expert_tool_continuation_in_same_dialog():
     assert session.dialog_id == "dialog-expert-1"
     assert len(session.prompts) == 3
     # [0] контракт, [1] задача, [2] короткая обёртка результата.
-    assert session.prompts[1] == TASK
+    assert session.prompts[1].startswith(TASK)
+    assert "Напоминание: команды выполняет мой процесс" in session.prompts[1]
     assert "bash вернул:" in session.prompts[2]
+    assert "Напоминание: команды выполняет мой процесс" in session.prompts[2]
     assert "Thu Nov 27 17:00:00 MSK 2026" in session.prompts[2]
     assert "<tool_result" not in session.prompts[2]
     assert "Продолжай." in session.prompts[2]

@@ -1487,15 +1487,51 @@ def _expert_contract_only_prompt(tools: List[dict]) -> str:
     return build_expert_contract(tools)
 
 
-def _expert_task_prompt(goal: str) -> str:
-    """Второй вызов: чистая задача обычным текстом, без служебных тегов."""
-    return goal
+def _expert_tool_names(tools: List[dict]) -> List[str]:
+    names = []
+    for tool in tools or []:
+        fn = tool.get("function") or {}
+        name = fn.get("name")
+        if name:
+            names.append(str(name))
+    return names
+
+
+def _expert_tool_reminder(tools: List[dict]) -> str:
+    """Короткое напоминание на каждый Expert-ход.
+
+    Контракт с полным каталогом отправляется только в handshake; в длинном
+    диалоге Алиса теряет его из контекста и перестаёт вызывать инструменты.
+    Напоминание возвращает имена команд и формат, не раздувая prompt схемами.
+    """
+    names = _expert_tool_names(tools)
+    if not names:
+        return ""
+    return (
+        "Напоминание: команды выполняет мой процесс, не ты.\n"
+        "Доступные команды: " + ", ".join(names) + ".\n"
+        "Формат: строка-описание, затем JSON "
+        '{"tool": "<имя>", "args": {...}} — если нужна моя машина; '
+        "иначе обычный текст. Не утверждай, что файл создан, команда "
+        "выполнена или проверка пройдена, без результата инструмента."
+    )
+
+
+def _expert_task_prompt(goal: str, tools: Optional[List[dict]] = None) -> str:
+    """Второй вызов: чистая задача + короткое напоминание о командах."""
+    reminder = _expert_tool_reminder(tools or [])
+    if not reminder:
+        return goal
+    return (goal + "\n\n" + reminder + "\n\n"
+            "Если задача требует действий в моём workspace (файлы, git, "
+            "тесты, обучение), начни с JSON-вызова; не заменяй работу планом.")
 
 
 def _expert_continuation_prompt(tool_messages: List[dict],
                                 goal: Optional[str],
                                 native_notes: Optional[List[str]] = None,
-                                tool_names: Optional[Dict[str, str]] = None) -> str:
+                                tool_names: Optional[Dict[str, str]] = None,
+                                tools: Optional[List[dict]] = None) -> str:
     blocks = []
     for message in tool_messages:
         name = (message.get("name")
@@ -1510,6 +1546,9 @@ def _expert_continuation_prompt(tool_messages: List[dict],
     prompt += "Вот что вернули инструменты:\n\n" + "\n\n".join(blocks)
     if goal:
         prompt += "\n\nЗадача: " + goal
+    reminder = _expert_tool_reminder(tools or [])
+    if reminder:
+        prompt += "\n\n" + reminder
     prompt += "\n\nПродолжай."
     return prompt
 
@@ -1604,11 +1643,12 @@ def _prepare_expert_prompt(session, tools: List[dict], flat_prompt: str,
                     fn = tc.get("function") or {}
                     if tc.get("id") and fn.get("name"):
                         tool_names[tc["id"]] = fn["name"]
-        return (_expert_continuation_prompt(tool_messages, goal, native_notes, tool_names),
+        return (_expert_continuation_prompt(
+                    tool_messages, goal, native_notes, tool_names, tools),
                 True, goal)
     state = getattr(session, "_expert_contract_state", None) or {}
     if goal and goal != state.get("goal"):
-        return _expert_task_prompt(goal), False, goal
+        return _expert_task_prompt(goal, tools), False, goal
     return _expert_resume_prompt(goal), False, goal
 
 
