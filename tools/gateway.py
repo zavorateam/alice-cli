@@ -1487,51 +1487,36 @@ def _expert_contract_only_prompt(tools: List[dict]) -> str:
     return build_expert_contract(tools)
 
 
-def _expert_tool_names(tools: List[dict]) -> List[str]:
-    names = []
-    for tool in tools or []:
-        fn = tool.get("function") or {}
-        name = fn.get("name")
-        if name:
-            names.append(str(name))
-    return names
+def _expert_turn_prompt(goal: str, tools: List[dict],
+                        *, new_chat: bool = False,
+                        continuation: bool = False) -> str:
+    """Задача/продолжение + полная памятка на текущий ход.
 
-
-def _expert_tool_reminder(tools: List[dict]) -> str:
-    """Короткое напоминание на каждый Expert-ход.
-
-    Контракт с полным каталогом отправляется только в handshake; в длинном
-    диалоге Алиса теряет его из контекста и перестаёт вызывать инструменты.
-    Напоминание возвращает имена команд и формат, не раздувая prompt схемами.
+    Памятка повторяет must-haves из tool_contract/expert_prompt без полных
+    JSON Schema: у Expert короткая память диалога, а после compact_context
+    DSH создаёт новый Alice-чат, где старого контракта уже нет.
     """
-    names = _expert_tool_names(tools)
-    if not names:
-        return ""
-    return (
-        "Напоминание: команды выполняет мой процесс, не ты.\n"
-        "Доступные команды: " + ", ".join(names) + ".\n"
-        "Формат: строка-описание, затем JSON "
-        '{"tool": "<имя>", "args": {...}} — если нужна моя машина; '
-        "иначе обычный текст. Не утверждай, что файл создан, команда "
-        "выполнена или проверка пройдена, без результата инструмента."
+    from expert_prompt import build_expert_turn_instruction
+    instruction = build_expert_turn_instruction(
+        tools, new_chat=new_chat, continuation=continuation
     )
-
-
-def _expert_task_prompt(goal: str, tools: Optional[List[dict]] = None) -> str:
-    """Второй вызов: чистая задача + короткое напоминание о командах."""
-    reminder = _expert_tool_reminder(tools or [])
-    if not reminder:
+    if not instruction:
         return goal
-    return (goal + "\n\n" + reminder + "\n\n"
-            "Если задача требует действий в моём workspace (файлы, git, "
-            "тесты, обучение), начни с JSON-вызова; не заменяй работу планом.")
+    return goal + "\n\n" + instruction
+
+
+def _expert_task_prompt(goal: str, tools: Optional[List[dict]] = None,
+                        *, new_chat: bool = False) -> str:
+    """Второй вызов: чистая задача + полная памятка о командах."""
+    return _expert_turn_prompt(goal, tools or [], new_chat=new_chat)
 
 
 def _expert_continuation_prompt(tool_messages: List[dict],
                                 goal: Optional[str],
                                 native_notes: Optional[List[str]] = None,
                                 tool_names: Optional[Dict[str, str]] = None,
-                                tools: Optional[List[dict]] = None) -> str:
+                                tools: Optional[List[dict]] = None,
+                                *, new_chat: bool = False) -> str:
     blocks = []
     for message in tool_messages:
         name = (message.get("name")
@@ -1546,17 +1531,25 @@ def _expert_continuation_prompt(tool_messages: List[dict],
     prompt += "Вот что вернули инструменты:\n\n" + "\n\n".join(blocks)
     if goal:
         prompt += "\n\nЗадача: " + goal
-    reminder = _expert_tool_reminder(tools or [])
+    reminder = _expert_turn_prompt(
+        "", tools or [], new_chat=new_chat, continuation=True
+    )
     if reminder:
         prompt += "\n\n" + reminder
     prompt += "\n\nПродолжай."
     return prompt
 
 
-def _expert_resume_prompt(goal: Optional[str]) -> str:
+def _expert_resume_prompt(goal: Optional[str], tools: Optional[List[dict]] = None,
+                          *, new_chat: bool = False) -> str:
     text = "Продолжаем задачу."
     if goal:
         text += "\n\n" + goal
+    reminder = _expert_turn_prompt(
+        "", tools or [], new_chat=new_chat, continuation=False
+    )
+    if reminder:
+        text += "\n\n" + reminder
     return text + "\n\nПродолжай."
 
 
@@ -1617,7 +1610,8 @@ async def _expert_perform_handshake(session, tools: List[dict],
 
 
 def _prepare_expert_prompt(session, tools: List[dict], flat_prompt: str,
-                           messages: List[dict]) -> Tuple[str, bool, Optional[str]]:
+                           messages: List[dict], *,
+                           new_chat: bool = False) -> Tuple[str, bool, Optional[str]]:
     """Готовит prompt для текущего Expert-хода (без отправки).
 
     Контракт уже установлен отдельным первым вызовом. Здесь — либо чистая
@@ -1644,12 +1638,13 @@ def _prepare_expert_prompt(session, tools: List[dict], flat_prompt: str,
                     if tc.get("id") and fn.get("name"):
                         tool_names[tc["id"]] = fn["name"]
         return (_expert_continuation_prompt(
-                    tool_messages, goal, native_notes, tool_names, tools),
+                    tool_messages, goal, native_notes, tool_names, tools,
+                    new_chat=new_chat),
                 True, goal)
     state = getattr(session, "_expert_contract_state", None) or {}
     if goal and goal != state.get("goal"):
-        return _expert_task_prompt(goal, tools), False, goal
-    return _expert_resume_prompt(goal), False, goal
+        return _expert_task_prompt(goal, tools, new_chat=new_chat), False, goal
+    return _expert_resume_prompt(goal, tools, new_chat=new_chat), False, goal
 
 
 def _sync_expert_contract_state(session, tools: List[dict],
@@ -2305,7 +2300,7 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                         status_code=502,
                     )
             prompt, _expert_cont, expert_goal = _prepare_expert_prompt(
-                session, tools, flat_prompt, messages
+                session, tools, flat_prompt, messages, new_chat=is_new_chat
             )
             if rf_suffix:
                 prompt += "\n\n" + rf_suffix

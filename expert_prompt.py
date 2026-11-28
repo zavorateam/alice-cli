@@ -111,3 +111,101 @@ def format_tool_observation(
     elif exit_code is not None:
         lines.append("stderr: (пусто)")
     return "\n".join(lines)
+
+
+def _tool_arg_keys(tool: Dict[str, Any], limit: int = 6) -> str:
+    """Компактные имена аргументов: обязательные без ?, необязательные с ?."""
+    schema = tool.get("schema") or {}
+    props = schema.get("properties") or {}
+    required = [str(k) for k in (schema.get("required") or [])]
+    keys = required[:limit]
+    if len(keys) < limit:
+        optional = [str(k) for k in props if str(k) not in required]
+        keys += [f"{k}?" for k in optional[:limit - len(keys)]]
+    if not keys:
+        keys = [f"{k}?" for k in list(props)[:limit]]
+    return ",".join(keys)
+
+
+def build_expert_turn_instruction(
+    tools: Optional[Iterable[Any]],
+    *,
+    new_chat: bool = False,
+    continuation: bool = False,
+) -> str:
+    """Памятка на КАЖДЫЙ ход Expert'а.
+
+    Полный контракт с описаниями отправляется в handshake, но у Алисы короткая
+    память диалога: после compact/reset и длинного tool-loop она теряет формат
+    и имена команд. Памятка повторяет must-haves без полных JSON Schema.
+    """
+    raw_tools = list(tools or [])
+    normalized = normalize_tools(raw_tools)
+    if not normalized:
+        return ""
+
+    names = [str(t["name"]) for t in normalized]
+    lines = [
+        "ПАМЯТКА НА ЭТОТ ХОД.",
+    ]
+    if new_chat:
+        lines.append(
+            "Это новый чат: контекст сброшен. Не опирайся на предыдущую "
+            "историю — ниже всё, что нужно для работы."
+        )
+    lines += [
+        "Ты работаешь внутри DSH. Твои собственные Python, вычисления, поиск "
+        "и файлы в песочнице остаются; их никто не отключает.",
+        "Команды из списка ниже — команды МОЕГО процесса, не твой "
+        "инструментарий. Ты их не исполняешь: пишешь JSON-вызов, я исполняю "
+        "его на своей машине и возвращаю stdout, exit_code и stderr.",
+        "Если задача требует действия в моём workspace (файлы, git, тесты, "
+        "обучение, shell) — начни с JSON-вызова. Не заменяй действие планом, "
+        "отчётом или описанием того, что «сделала».",
+        "",
+        "ФОРМАТ: одна короткая строка-описание (5–15 слов), затем JSON:",
+        '{"tool": "<имя из списка>", "args": {"<ключ>": "<значение>"}}',
+        "Можно несколько вызовов подряд — по строке-описанию на каждый. "
+        "Без ```json, без <tool_call>, без markdown, без команд в тексте и "
+        "без пояснений после JSON.",
+        "",
+        "ПРАВИЛА:",
+        "1. Имена команд и ключи аргументов бери только из списка ниже. "
+        "Обязательные аргументы не пропускай.",
+        "2. Не утверждай «создано», «выполнено», «проверено», пока не пришло "
+        "наблюдение с результатом. Без результата это выдумка.",
+        "3. Ошибка инструмента — не успех: сообщи об ошибке или сделай "
+        "другой вызов, не подменяй результат своими догадками.",
+        "4. Если действий в моей среде не нужно — дай обычный финальный "
+        "ответ без JSON.",
+        "5. Секреты, пароли, токены и .env не передавай.",
+    ]
+    if continuation:
+        lines += [
+            "6. Это продолжение: выше — наблюдения инструментов. Используй "
+            "их, не повторяй тот же вызов без причины; когда ответ готов — "
+            "финальный текст.",
+        ]
+    if "write" in names or "write_file" in names:
+        lines.append(
+            "Файл записывай через инструмент записи файла, а не через "
+            "echo > file или tee."
+        )
+    lines += [
+        "",
+        "СПИСОК КОМАНД (name(обязательные, необязательные?)):",
+    ]
+    for tool in normalized:
+        keys = _tool_arg_keys(tool)
+        name = tool["name"]
+        lines.append(f"  • {name}({keys})" if keys else f"  • {name}")
+    try:
+        example = _example_call(raw_tools)
+    except Exception:
+        example = '{"tool": "' + names[0] + '", "args": {}}'
+    lines += [
+        "",
+        "Пример формата (имя и аргументы должны быть из списка выше):",
+        example,
+    ]
+    return "\n".join(lines)

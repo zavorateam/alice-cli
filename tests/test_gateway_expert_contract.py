@@ -162,9 +162,12 @@ def test_expert_returns_native_text_plus_tool_calls_in_one_turn():
     assert "у тебя нет к ним" in session.prompts[0]
     assert "Ответь одним словом: Ок." in session.prompts[0]
     assert session.prompts[1].startswith(TASK)
-    assert "Напоминание: команды выполняет мой процесс" in session.prompts[1]
-    assert "bash" in session.prompts[1]
+    assert "ПАМЯТКА НА ЭТОТ ХОД" in session.prompts[1]
+    assert "Это новый чат: контекст сброшен" in session.prompts[1]
+    assert "bash(command,timeout?)" in session.prompts[1]
     assert "начни с JSON-вызова" in session.prompts[1]
+    assert "Не утверждай «создано»" in session.prompts[1]
+    assert "Без ```json" in session.prompts[1]
     assert "<system_instructions>" not in session.prompts[1]
     assert "СЕЙЧАС ВЫПОЛНИ ЗАДАЧУ" not in session.prompts[1]
     assert body["alice"]["status"] == "available"
@@ -203,9 +206,10 @@ def test_expert_tool_continuation_in_same_dialog():
     assert len(session.prompts) == 3
     # [0] контракт, [1] задача, [2] короткая обёртка результата.
     assert session.prompts[1].startswith(TASK)
-    assert "Напоминание: команды выполняет мой процесс" in session.prompts[1]
+    assert "ПАМЯТКА НА ЭТОТ ХОД" in session.prompts[1]
     assert "bash вернул:" in session.prompts[2]
-    assert "Напоминание: команды выполняет мой процесс" in session.prompts[2]
+    assert "ПАМЯТКА НА ЭТОТ ХОД" in session.prompts[2]
+    assert "Это продолжение: выше — наблюдения инструментов" in session.prompts[2]
     assert "Thu Nov 27 17:00:00 MSK 2026" in session.prompts[2]
     assert "<tool_result" not in session.prompts[2]
     assert "Продолжай." in session.prompts[2]
@@ -319,3 +323,49 @@ def test_expert_continuation_without_tool_name_uses_call_id_map():
     r2 = _post(client, history)
     assert r2.status_code == 200, r2.text[:300]
     assert "bash вернул:" in session.prompts[2]
+
+
+def test_expert_new_chat_after_runtime_context_change_repeats_full_instruction():
+    """compact_context/смена runtime-context → новый Alice-чат и полная памятка.
+
+    У Алисы короткая память: после сброса она не должна опираться на старый
+    контракт. Gateway обязан снова отправить handshake и памятку на ход.
+    """
+    runtime_1 = ("Current runtime context. Snapshot A.\n"
+                 "Current working directory: /Users/u/project")
+    runtime_2 = ("Current runtime context. Snapshot B.\n"
+                 "Current working directory: /Users/u/other")
+
+    def messages(runtime_text):
+        return [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": TASK},
+            {"role": "user", "content": runtime_text},
+        ]
+
+    session = _make_session([
+        _turn('<tool_call>{"tool": "bash", "args": {"command": "date"}}</tool_call>'),
+        _turn("Готово."),
+        _turn('<tool_call>{"tool": "bash", "args": {"command": "date"}}</tool_call>'),
+        _turn("Готово."),
+    ])
+    client, registry, catalog = _client(session)
+
+    assert _post(client, messages(runtime_1)).status_code == 200
+    assert session.closed == 0
+    first_task = session.prompts[1]
+    assert "Это новый чат: контекст сброшен" in first_task
+
+    # Тот же runtime-context: диалог не рвём, но памятка всё равно на ходе.
+    assert _post(client, messages(runtime_1)).status_code == 200
+    assert session.closed == 0
+    assert any("ПАМЯТКА НА ЭТОТ ХОД" in p for p in session.prompts[2:])
+
+    # Смена runtime-context: закрываем диалог, handshake заново, новая памятка.
+    before = len(session.prompts)
+    assert _post(client, messages(runtime_2)).status_code == 200
+    assert session.closed == 1
+    assert len(session.prompts) == before + 2  # handshake + task
+    assert "Ответь одним словом: Ок." in session.prompts[before]
+    assert "Это новый чат: контекст сброшен" in session.prompts[before + 1]
+    assert "bash(command,timeout?)" in session.prompts[before + 1]
