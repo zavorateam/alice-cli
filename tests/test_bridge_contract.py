@@ -60,7 +60,7 @@ def test_expert_bridge_contract_keeps_native_and_local_tools():
     assert '{"tool": "shell", "args": {"cmd": "uname -a"}}' in contract
     assert "Python" in contract and "песочниц" in contract
     assert "shell" in contract and "write_file" in contract
-    assert "Согласна работать" in contract
+    assert "Ответь одним словом: Ок." in contract
 
 
 def test_expert_bridge_canonical_parser_marker_and_shell_normalization():

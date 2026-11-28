@@ -158,7 +158,9 @@ def test_expert_returns_native_text_plus_tool_calls_in_one_turn():
     # Первый вызов — только контракт, второй — чистая задача.
     assert len(session.prompts) == 2
     assert '{"tool": "bash", "args": {"command": "uname -a"}}' in session.prompts[0]
-    assert "ВАЖНО ПРО РЕАЛЬНОСТЬ ИНСТРУМЕНТОВ" in session.prompts[0]
+    assert "ЧТО ОТ ТЕБЯ НУЖНО" in session.prompts[0]
+    assert "у тебя нет к ним" in session.prompts[0]
+    assert "Ответь одним словом: Ок." in session.prompts[0]
     assert session.prompts[1] == TASK
     assert "<system_instructions>" not in session.prompts[1]
     assert "СЕЙЧАС ВЫПОЛНИ ЗАДАЧУ" not in session.prompts[1]

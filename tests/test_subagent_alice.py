@@ -46,9 +46,9 @@ def test_expert_example_prefers_bash_over_first_tool():
 
 def test_expert_prompt_states_print_only_role():
     text = Path("prompts/expert_preagreement.txt").read_text(encoding="utf-8")
-    assert "ТВОЯ РОЛЬ — ТОЛЬКО ПЕЧАТАТЬ ТЕКСТ" in text
-    assert "не проверяешь, есть ли инструмент" in text
-    assert "обёртка реально исполняет JSON" in text
+    assert "ЧТО ОТ ТЕБЯ НУЖНО" in text
+    assert "у тебя нет к ним" in text
+    assert "верни JSON-вызов" in text
 
 
 def test_compact_tool_line_marks_optional_args():
