@@ -58,7 +58,7 @@
   `finish_reason=tool_calls`.
 - Обёртка инструмента — короткая: `shell вернул: … exit_code … stderr …`.
 - При `2>/dev/null` явно пишется `stderr: (подавлен командой 2>/dev/null)`.
-- Тесты: `504 passed`.
+- Тесты: `505 passed`.
 - С 28.11.2026 gateway отправляет полную памятку на каждый Expert-ход, а не
   только handshake: после `compact_context`/сброса диалога Алиса не помнит
   старый контракт. См. `docs/expert-turn-instruction.md`.

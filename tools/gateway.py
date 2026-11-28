@@ -1401,7 +1401,14 @@ async def _apply_runtime_context_reset(session, messages: List[dict]) -> bool:
     fingerprint = _runtime_context_fingerprint(messages)
     stored = getattr(session, "_runtime_context_fp", None)
     dialog_id = getattr(session, "dialog_id", None)
-    changed = stored is not None and fingerprint != stored
+    # DSH не обязан прикладывать runtime-context к каждому сообщению (например,
+    # после tool-call/компакции его в истории может не быть). Отсутствие блока
+    # — это НЕ смена контекста: иначе диалог рвался на каждом ходе.
+    changed = (
+        stored is not None
+        and fingerprint is not None
+        and fingerprint != stored
+    )
     if changed and dialog_id:
         try:
             await session.close(delete_dialog=True)
@@ -1416,10 +1423,11 @@ async def _apply_runtime_context_reset(session, messages: List[dict]) -> bool:
         except Exception:
             pass
         logger.info("runtime context changed -> new Alice dialog")
-    try:
-        setattr(session, "_runtime_context_fp", fingerprint)
-    except Exception:
-        pass
+    if fingerprint is not None:
+        try:
+            setattr(session, "_runtime_context_fp", fingerprint)
+        except Exception:
+            pass
     return changed
 
 
@@ -1529,8 +1537,9 @@ def _expert_continuation_prompt(tool_messages: List[dict],
         prompt += ("Мои результаты из предыдущего хода:\n"
                    + "\n".join(native_notes) + "\n\n")
     prompt += "Вот что вернули инструменты:\n\n" + "\n\n".join(blocks)
-    if goal:
-        prompt += "\n\nЗадача: " + goal
+    # Задачу в continuation не повторяем: она уже есть в диалоге; иначе
+    # Алиса иногда возвращает финальный ответ, к которому приклеена
+    # скопированная строка «Задача: ...».
     reminder = _expert_turn_prompt(
         "", tools or [], new_chat=new_chat, continuation=True
     )

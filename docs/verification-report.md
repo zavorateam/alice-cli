@@ -16,12 +16,12 @@
 | 7 | Единый контракт MCP/HTTP/CLI/subagent | **SUCCESS** | `tool_contract.py` — единственный источник; gateway `_extract_tool_calls` делегирует туда; tests `test_tool_contract` 12, `test_bridge_contract` 6 |
 | 8 | DSH-профиль: все модели, subagent allowedModels | **SUCCESS (static)** | `dsh --profile web --dump-config` exit 0, 14 alice-* id; YAML OK. Live-пикер — **NOT_VERIFIED** (нужен рестарт GUI) |
 | 9 | CLI shell/exec/files/network/secrets аудит | **PARTIAL** | критичные C1/H1/H2/H3/H5/C3/M4/M3 закрыты кодом+тестами; MCP env scrubbed; остатки: реальный `alice_tools.json` — `strict=false` (осознанно), TOCTOU LOW |
-| 10 | Регрессия/контрактные тесты | **SUCCESS** | `pytest tests -q` → **504 passed**; compileall OK |
+| 10 | Регрессия/контрактные тесты | **SUCCESS** | `pytest tests -q` → **505 passed**; compileall OK |
 | 11 | Живые проверки с лимитом | **SUCCESS** | Expert CLI: handshake + 2 tool-итерации, реальный shell; gateway: handshake+task → `tool_calls`; base/pro/taxi — без Expert-квоты |
 | 12 | Независимый review точного снапшота | **SUCCESS (по рабочему дереву)** | security-аудит + независимый reviewer; замечания blocker/major устранены, см. раздел ниже |
 | 13 | MCP `alice_expert` на длинной задаче после restart DSH | **SUCCESS** | `toolCallTimeoutMs: 600000` в dump-config; тот же lossless-кодек-запрос, который падал с `Request timed out`, занял 71,4 c и вернул полный ответ |
 | 14 | DSH-сабагент на Alice base/pro/expert | **SUCCESS** | реальные сабагенты вызвали `bash` → `OS=Linux; CORES=16`; до фикса base не вызывал tool, expert отказывался; см. `docs/subagent-alice-verification.md` |
-| 15 | Регрессия после фикса сабагента | **SUCCESS** | `pytest tests -q` → **504 passed**; `git diff --check` clean |
+| 15 | Регрессия после фикса сабагента | **SUCCESS** | `pytest tests -q` → **505 passed**; `git diff --check` clean |
 
 ## Живые доказательства (кратко)
 
@@ -57,7 +57,7 @@
 диалоге, notice в content у app-моделей, `unknown`→503 гонка, fail-open для
 не перечисленных инструментов.
 
-Исправлено после ревью (все с тестами, suite 504 passed):
+Исправлено после ревью (все с тестами, suite 505 passed):
 
 1. `tool_bridge.py` больше не содержит второй regex-парсер: `_parse_calls`
    делегирует в `tool_contract.parse_tool_calls` с allowlist реестра; shell

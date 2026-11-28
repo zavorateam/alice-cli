@@ -481,7 +481,7 @@ pip install -r requirements-dev.txt
 git diff --check
 ```
 
-Актуальный прогон: **504 passed**.
+Актуальный прогон: **505 passed**.
 
 ## Безопасность
 

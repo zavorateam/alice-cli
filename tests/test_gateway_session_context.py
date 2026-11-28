@@ -159,3 +159,32 @@ def test_persistent_session_sends_only_new_tail():
     assert "первый вопрос про диск" in session.prompts[0]
     assert "первый вопрос про диск" not in session.prompts[1]
     assert "второй вопрос про память" in session.prompts[1]
+
+
+def test_missing_runtime_context_does_not_reset_dialog():
+    """DSH может не приложить runtime-context к очередному сообщению.
+
+    Отсутствие блока — не смена контекста. Раньше fingerprint=None сравнивался
+    с сохранённым и диалог закрывался на каждом таком ходе; Алиса теряла
+    предыдущий вызов и отвечала «контекст сброшен».
+    """
+    client, registry = _client()
+    assert _post(client, RUNTIME_1).status_code == 200
+    session = registry.sessions["dsh-session-1"]
+    assert session.closed == 0
+
+    # Сообщение без runtime-context: диалог должен остаться.
+    r = client.post(
+        "/v1/chat/completions",
+        headers={"X-Alice-Session-ID": "dsh-session-1"},
+        json={"model": "alice-base",
+              "messages": [{"role": "user", "content": "продолжай"}]},
+    )
+    assert r.status_code == 200
+    assert session.closed == 0, "нет runtime-блока — не повод рвать диалог"
+    assert session.sent == 2
+
+    # Возврат того же runtime-блока тоже не должен рвать диалог.
+    assert _post(client, RUNTIME_1).status_code == 200
+    assert session.closed == 0
+    assert session.sent == 3
