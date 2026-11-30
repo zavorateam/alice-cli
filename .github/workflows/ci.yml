@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - name: Run test suite
+        run: python -m pytest tests -q
+      - name: Whitespace check
+        run: git diff --check && git diff --cached --check
+
+  smoke-e2e:
+    name: Smoke + E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - name: Smoke suite
+        run: |
+          python -m pytest tests/test_cli_smoke.py tests/test_cli_verbose.py -q
+          python -m pytest tests/test_mcp_stdio_real.py -q
+      - name: E2E suite
+        run: python -m pytest tests/test_gateway_end_to_end.py tests/test_openai_sdk_integration.py -q
+
+  lint:
+    name: Lint + dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+      - name: Install ruff
+        run: python -m pip install ruff
+      - name: Ruff (fatal checks)
+        run: ruff check --select E9,F63,F7,F82 --no-cache .
+      - name: Validate workflow YAML
+        run: |
+          python - <<'PY'
+          import pathlib, sys, yaml
+          for p in pathlib.Path('.github/workflows').glob('*.y*ml'):
+              yaml.safe_load(p.read_text())
+          print('workflow yaml ok')
+          PY
+      - name: pip-audit
+        continue-on-error: true
+        run: |
+          python -m pip install pip-audit
+          python -m pip install -r requirements.txt -r requirements-dev.txt -r requirements-optional.txt
+          pip-audit --strict -r requirements.txt -r requirements-dev.txt -r requirements-optional.txt
+
+  secrets:
+    name: Secret scanning (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  codeql:
+    name: CodeQL (python)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: python
+          queries: security-extended
+      - uses: github/codeql-action/analyze@v3
