@@ -156,3 +156,31 @@ def test_bare_json_with_invalid_dollar_escape_is_repaired():
     calls = parse_tool_calls(text, [{"name": "shell"}])
     assert calls and calls[0]["name"] == "shell"
     assert calls[0]["arguments"]["cmd"] == 'echo "code=$?"'
+
+
+def test_double_backslash_before_paren_and_dollar_are_parsed():
+    """Реальный ответ Expert: shell-команда с \\( и \\) и awk '\$5'.
+
+    Один невалидный escape (\\$) не должен ломать разбор всей команды, а
+    валидная пара \\\\ перед скобкой должна сохраниться как один backslash.
+    """
+    text = (
+        'Проверю.\n{"tool": "bash", "args": {"command": '
+        '"find /tmp -type f \\\\( -name \'*.csv\' \\\\) | awk \'{print \\$5}\'"}}'
+    )
+    calls = parse_tool_calls(text, TOOLS)
+    assert len(calls) == 1
+    cmd = calls[0]["arguments"]["command"]
+    assert "\\(" in cmd and "\\)" in cmd
+    assert "$5" in cmd
+
+
+def test_two_bare_json_calls_in_one_message_are_both_parsed():
+    text = (
+        'Сначала одно.\n'
+        '{"tool": "bash", "args": {"command": "echo one"}}\n\n'
+        'Потом другое.\n'
+        '{"tool": "bash", "args": {"command": "echo two"}}'
+    )
+    calls = parse_tool_calls(text, TOOLS)
+    assert [c["arguments"]["command"] for c in calls] == ["echo one", "echo two"]

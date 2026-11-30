@@ -333,7 +333,7 @@ def parse_tool_calls(
     return calls
 
 
-_RE_INVALID_ESCAPE = re.compile(r'\\(?!["\\/bfnrtu])')
+_RE_INVALID_ESCAPE = re.compile(r'(?<!\\)\\(?!["\\/bfnrtu])')
 
 
 def _sanitize_json_escapes(raw: str) -> str:

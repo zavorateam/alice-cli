@@ -1677,6 +1677,47 @@ def _tool_schema(tools: List[dict], name: str) -> dict:
     return {}
 
 
+def _normalize_ask_user_question_args(args: dict) -> dict:
+    """Приводим вольный ответ Алисы к схеме DSH ask_user_question.
+
+    Expert регулярно присылает questions как список строк или забывает
+    обязательный id. Это валидный вопрос по смыслу, но gateway отклонял ход
+    с schema violation; нормализуем, чтобы не терять уточнение.
+    """
+    questions = args.get("questions")
+    if isinstance(questions, str):
+        try:
+            parsed = json.loads(questions)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if isinstance(parsed, list):
+            questions = parsed
+    if not isinstance(questions, list):
+        return args
+    out: List[Any] = []
+    for index, item in enumerate(questions, start=1):
+        if isinstance(item, str):
+            item = {"id": f"q{index}", "question": item}
+        elif isinstance(item, dict):
+            item = dict(item)
+            if not isinstance(item.get("id"), str) or not item.get("id"):
+                item["id"] = f"q{index}"
+            if not isinstance(item.get("question"), str) or not item.get("question"):
+                text = item.pop("text", None)
+                if isinstance(text, str):
+                    item["question"] = text
+            options = item.get("options")
+            if isinstance(options, list):
+                item["options"] = [
+                    {"label": option} if isinstance(option, str) else option
+                    for option in options
+                ]
+        out.append(item)
+    args = dict(args)
+    args["questions"] = out
+    return args
+
+
 def _normalize_tool_args(name: str, args: Any, tools: List[dict]) -> dict:
     """cmd->command и прочие синонимы аргументов по схеме инструмента."""
     if isinstance(args, str):
@@ -1686,6 +1727,8 @@ def _normalize_tool_args(name: str, args: Any, tools: List[dict]) -> dict:
             return {}
     if not isinstance(args, dict):
         return {}
+    if name == "ask_user_question":
+        args = _normalize_ask_user_question_args(args)
     schema = _tool_schema(tools, name)
     props = schema.get("properties") if isinstance(schema, dict) else None
     if not isinstance(props, dict) or not props:
