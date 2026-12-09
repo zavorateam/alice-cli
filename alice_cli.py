@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 try:
@@ -24,8 +25,9 @@ except ImportError:
     except ImportError:
         readline = None
 
-from agents import SuggestionAction, registry
+from agents import DEFAULT_AGENT_ID, SuggestionAction, registry
 from agents.base import ThinkingStep
+from agents.errors import AgentAmbiguousError, AgentNotFoundError
 from alice_server import AliceAgentManager, AliceTurnResponse
 from alice_auth import load_credentials_with_cookies, verify_credentials
 
@@ -42,6 +44,8 @@ TEXT_MUTED = "\033[38;2;130;135;145m"
 
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 DEFAULT_CONFIG = "alice_tools.json"
+# Пользовательская конфигурация агентов (TOML) — единый формат (contract §2).
+DEFAULT_ALICE_CONFIG = "alice.toml"
 
 # audit H1: approval должен показывать аргументы, а не только имя инструмента.
 APPROVAL_ARGS_MAX_CHARS = 300
@@ -129,7 +133,7 @@ class AliceCliSession:
     def __init__(
         self,
         manager: AliceAgentManager,
-        default_agent: str = "pro",
+        default_agent: str = DEFAULT_AGENT_ID,
         ephemeral: bool = False,
         tools=None,
         bridge=None,
@@ -286,9 +290,22 @@ class AliceCliSession:
                 a = registry.get(self.current_agent)
                 print(f"{TEXT_MUTED}Текущий: {BOLD}{a.name}{RESET} (id={a.id})")
             else:
-                a = registry.get(arg)
-                if a.id != arg.lower() and a.id != arg:
-                    print(f"{ACCENT_YELLOW}⚠ '{arg}' не найден, fallback на '{a.id}'{RESET}")
+                # Строгое разрешение (§6): неизвестный/неоднозначный id —
+                # ошибка, без молчаливой подмены другим агентом.
+                try:
+                    a = registry.resolve(arg)
+                except AgentNotFoundError:
+                    print(
+                        f"{ALICE_RED}✗{RESET} Агент '{arg}' не найден. "
+                        f"{TEXT_MUTED}Доступные: {', '.join(sorted(registry.known_ids()))}{RESET}"
+                    )
+                    return "handled"
+                except AgentAmbiguousError as e:
+                    print(
+                        f"{ALICE_RED}✗{RESET} Неоднозначный агент '{arg}'. "
+                        f"{TEXT_MUTED}Кандидаты: {', '.join(e.candidates)}{RESET}"
+                    )
+                    return "handled"
                 self.current_agent = a.id
                 self.active_suggestions = []
                 print(f"{ACCENT_GREEN}✓{RESET} → {BOLD}{a.name}{RESET} (id={a.id})")
@@ -733,7 +750,31 @@ class AliceCliSession:
 
 
 # ---------- bootstrap helpers ----------
-async def _load_tools_or_none(config_path: str):
+def _load_alice_config(path: Optional[str]):
+    """Загрузить пользовательскую TOML-конфигурацию (docs/config-agent-architecture.md).
+
+    Единственный путь чтения пользовательской конфигурации: ConfigLoader
+    (рекурсивный include, циклы, provenance, атомарность). Ошибка не
+    игнорируется — CLI завершается с понятным сообщением.
+
+    Возвращает ConfigModel либо None, если файл не задан и не существует.
+    """
+    from config import ConfigError, ConfigLoader
+
+    candidate = path or (DEFAULT_ALICE_CONFIG if os.path.exists(DEFAULT_ALICE_CONFIG) else None)
+    if not candidate:
+        return None
+    if not os.path.exists(candidate):
+        print(f"\033[31m[Ошибка конфигурации]: файл не найден: {candidate}{RESET}")
+        sys.exit(1)
+    try:
+        return ConfigLoader().load(Path(candidate))
+    except ConfigError as e:
+        print(f"\033[31m[Ошибка конфигурации {candidate}]: {e}{RESET}")
+        sys.exit(1)
+
+
+async def _load_tools_or_none(config_path: str, config=None):
     if not os.path.exists(config_path):
         return None, {}
     try:
@@ -745,7 +786,7 @@ async def _load_tools_or_none(config_path: str):
     print(f"{TEXT_MUTED}Загрузка инструментов: {config_path}...{RESET}")
     try:
         from local_tools import load_tools_from_config_async
-        tools = await load_tools_from_config_async(config_path)
+        tools = await load_tools_from_config_async(config_path, config=config)
         if tools.tools:
             print(f"{ACCENT_GREEN}✓{RESET} Инструментов: {BOLD}{len(tools.tools)}{RESET}")
         else:
@@ -781,7 +822,7 @@ def _build_meeseeks(manager, tools, raw_cfg, session, show_thinking):
 
         def factory(sub_mgr, reg):
             return LocalToolBridge(
-                sub_mgr, reg, agent_id="pro",
+                sub_mgr, reg, agent_id=DEFAULT_AGENT_ID,
                 max_iterations=int(mk.get("bridge_max_iterations", 8)),
                 approve_callback=(None if session.yolo else session._approve_tool),
                 show_thinking=show_thinking,
@@ -826,11 +867,14 @@ async def async_main():
     parser.add_argument("--auth", help="Токен (y0_...) или путь к файлу")
     parser.add_argument("--token", help="OAuth токен")
     parser.add_argument("--cookies", help="Путь к файлу cookies")
-    parser.add_argument("--agent", default="pro")
+    parser.add_argument("--agent", default=None,
+                        help="Начальный агент (по умолчанию default_agent из конфигурации)")
     parser.add_argument("-e", "--ephemeral", action="store_true")
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--thinking", action="store_true")
     parser.add_argument("--tools-config", default=None)
+    parser.add_argument("--config", default=None,
+                        help="TOML-конфигурация (агенты, overrides); по умолчанию alice.toml")
     parser.add_argument("--yolo", action="store_true")
     parser.add_argument("--no-tools", action="store_true")
     parser.add_argument("--no-meeseeks", action="store_true")
@@ -871,17 +915,41 @@ async def async_main():
         auth_str = "OAuth + cookies"
     print(f"{ACCENT_GREEN}✓{RESET} {msg} | {BOLD}{auth_str}{RESET}")
 
-    manager = AliceAgentManager(creds, verbose=args.verbose, show_thinking=args.thinking)
+    # Пользовательская TOML-конфигурация: единственный источник overrides.
+    alice_config = _load_alice_config(args.config)
+    if alice_config is not None and not alice_config.is_empty():
+        print(f"{TEXT_MUTED}Конфигурация: {', '.join(str(s) for s in alice_config.sources)}{RESET}")
+
+    manager = AliceAgentManager(
+        creds, verbose=args.verbose, show_thinking=args.thinking, config=alice_config,
+    )
     try:
         await manager.initialize(initial_dialog_id=args.dialog_id)
     except Exception as e:
         print(f"\n\033[31m[Ошибка подключения]: {e}{RESET}")
         sys.exit(1)
 
+    # --agent разрешается через общий реестр (§6): явная ошибка вместо подмены.
+    # Без --agent берётся default_agent из конфигурации.
+    try:
+        args.agent = registry.resolve(args.agent).id
+    except AgentNotFoundError:
+        print(
+            f"\033[31m[Ошибка]: агент '{args.agent}' не найден. "
+            f"Доступные: {', '.join(sorted(registry.known_ids()))}{RESET}"
+        )
+        sys.exit(1)
+    except AgentAmbiguousError as e:
+        print(
+            f"\033[31m[Ошибка]: неоднозначный агент '{args.agent}'. "
+            f"Кандидаты: {', '.join(e.candidates)}{RESET}"
+        )
+        sys.exit(1)
+
     tools, raw_cfg = None, {}
     if not args.no_tools:
         config_path = args.tools_config or DEFAULT_CONFIG
-        tools, raw_cfg = await _load_tools_or_none(config_path)
+        tools, raw_cfg = await _load_tools_or_none(config_path, config=alice_config)
 
     session = AliceCliSession(
         manager=manager, default_agent=args.agent, ephemeral=args.ephemeral,

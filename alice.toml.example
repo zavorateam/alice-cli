@@ -1,0 +1,28 @@
+# Пример пользовательской конфигурации alice-cli (TOML).
+#
+# Скопируйте в alice.toml (или укажите путь через --config).
+# Контракт: docs/config-agent-architecture.md
+#
+# include допустим ТОЛЬКО в корне документа (до первой таблицы);
+# пути разрешаются относительно файла, в котором объявлены.
+#
+# include = ["agents.local.toml"]
+
+# Агент по умолчанию, если не передан --agent.
+default_agent = "pro"
+
+# Переопределения встроенных агентов. aliases ОБЪЕДИНЯЮТСЯ со встроенными.
+[agents.pro]
+aliases = ["умный", "smart"]
+
+# [agents.expert]
+# timeout = 600.0
+
+# [agents.taxi]
+# aliases = ["таксон"]
+# timeout = 120.0
+
+# MCP-серверы для локальных инструментов.
+# [mcp_servers.fetch]
+# command = "uvx"
+# args = ["mcp-server-fetch"]

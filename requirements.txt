@@ -4,3 +4,4 @@ fastapi
 uvicorn
 aiohttp
 jsonschema>=4.0
+tomli>=2.0; python_version < "3.11"   # TOML-парсер для Python 3.10 (на 3.11+ есть tomllib)

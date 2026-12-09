@@ -101,6 +101,11 @@ def decode_dialog_action(payload_str: str) -> str:
     return payload_str
 
 
+# Агент по умолчанию — единственный источник (doc §6).
+# Реестр реэкспортирует константу как DEFAULT_AGENT_ID.
+DEFAULT_AGENT_ID = "pro"
+
+
 class AliceAgent(ABC):
     id: str = ""
     name: str = ""

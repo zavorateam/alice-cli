@@ -653,13 +653,20 @@ class LocalToolRegistry:
             await c.close()
 
 
-async def load_tools_from_config_async(config_path: str) -> LocalToolRegistry:
-    reg = LocalToolRegistry()
-    if not config_path or not os.path.exists(config_path):
-        return reg
+async def load_tools_from_config_async(config_path: str,
+                                       config=None) -> LocalToolRegistry:
+    """Загрузить локальные инструменты из JSON-конфига и TOML ConfigModel.
 
-    with open(config_path, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
+    Args:
+        config_path: путь к `alice_tools.json` (может отсутствовать).
+        config: необязательный `ConfigModel` (TOML). Его `[mcp_servers]`
+            добавляются к MCP-серверам — иначе секция TOML молча игнорировалась.
+    """
+    reg = LocalToolRegistry()
+    cfg: Dict[str, Any] = {}
+    if config_path and os.path.exists(config_path):
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
 
     sc = cfg.get("shell") or {}
     if sc.get("enabled", True):
@@ -720,8 +727,19 @@ async def load_tools_from_config_async(config_path: str) -> LocalToolRegistry:
                 allow_sensitive=allow_sensitive,
             ))
 
-    for name, server in (cfg.get("mcpServers") or {}).items():
-        cmd = [server["command"]] + list(server.get("args", []))
+    # MCP-серверы: JSON-конфиг + TOML [mcp_servers]. TOML имеет приоритет
+    # (пользовательские overrides не теряются), затем JSON.
+    servers: Dict[str, Any] = dict(cfg.get("mcpServers") or {})
+    if config is not None:
+        for name, server in (config.mcp_servers or {}).items():
+            servers[name] = dict(server)
+
+    for name, server in servers.items():
+        command = server.get("command")
+        if not command:
+            logger.warning(f"MCP '{name}': не задан command — пропущен")
+            continue
+        cmd = [command] + list(server.get("args", []))
         try:
             await reg.add_mcp_server(name, cmd, server.get("env"))
         except Exception as e:

@@ -13,6 +13,7 @@ import logging
 import os
 
 from agents.base import (
+    DEFAULT_AGENT_ID,
     AgentWidget,
     AliceAgent,
     AliceTurnResponse,
@@ -20,9 +21,19 @@ from agents.base import (
     ThinkingStep,
     decode_dialog_action,
 )
-from agents.registry import AgentRegistry, registry
+# ВАЖНО: импортируем модуль, а не только имена из него.
+# `from agents.registry import registry` привязал бы атрибут пакета
+# `agents.registry` к экземпляру AgentRegistry, и тогда `import
+# agents.registry as m` возвращал бы синглтон вместо модуля, а
+# `from agents.registry import X` во время инициализации пакета — падал бы
+# с AttributeError. Канонический шаблон: модуль → нужные имена из него.
+import agents.registry as _registry_mod
+
+registry = _registry_mod.registry
+AgentRegistry = _registry_mod.AgentRegistry
 
 __all__ = [
+    "DEFAULT_AGENT_ID",
     "AgentWidget",
     "AliceAgent",
     "AliceTurnResponse",

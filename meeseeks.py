@@ -10,8 +10,9 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
-from agents import registry
+from agents import DEFAULT_AGENT_ID, registry
 from agents.base import AliceTurnResponse, ThinkingStep
+from agents.errors import AgentAmbiguousError, AgentNotFoundError
 from alice_server import AliceAgentManager, uuid7
 from local_tools import LocalTool, LocalToolRegistry, ToolResult
 
@@ -36,7 +37,7 @@ class MeeseeksResult:
     success: bool
     text: str
     error: Optional[str] = None
-    agent_id: str = "pro"
+    agent_id: str = DEFAULT_AGENT_ID
     dialog_id: Optional[str] = None
     depth: int = 0
     elapsed: float = 0.0
@@ -56,7 +57,7 @@ def _looks_like_error(text: str) -> Optional[str]:
 
 
 class _SubManager:
-    def __init__(self, parent: AliceAgentManager, dialog_id: str, agent_id: str = "pro"):
+    def __init__(self, parent: AliceAgentManager, dialog_id: str, agent_id: str = DEFAULT_AGENT_ID):
         self.parent = parent
         self.dialog_id = dialog_id
         self.prev_req_id: Optional[str] = None
@@ -105,11 +106,22 @@ class MeeseeksPool:
         self._live_spawns = 0
 
     def _resolve_agent(self, agent_id: str):
-        all_ids = {a.id for a in registry.list_all()}
-        if agent_id in all_ids:
-            return agent_id, None
-        fallback = registry.get(agent_id)
-        return fallback.id, f"agent '{agent_id}' не найден, использую '{fallback.id}'"
+        """Разрешить агента через единый реестр (§6).
+
+        Неизвестный явный идентификатор — ошибка без подмены другим агентом:
+        возвращается (None, причина), и spawn завершается отказом.
+        """
+        try:
+            return registry.resolve(agent_id).id, None
+        except AgentNotFoundError:
+            return None, (
+                f"agent '{agent_id}' не найден. "
+                f"Доступные: {', '.join(sorted(registry.known_ids()))}"
+            )
+        except AgentAmbiguousError as e:
+            return None, (
+                f"agent '{agent_id}' неоднозначен: {', '.join(e.candidates)}"
+            )
 
     async def _emit(self, kind: str, handle: str, agent_id: str, info: str):
         if self.on_event:
@@ -118,14 +130,18 @@ class MeeseeksPool:
             except Exception as e:
                 logger.debug(f"on_event: {e}")
 
-    async def spawn(self, task: str, agent_id: str = "pro", timeout: float = 180.0) -> MeeseeksResult:
+    async def spawn(self, task: str, agent_id: str = DEFAULT_AGENT_ID, timeout: float = 180.0) -> MeeseeksResult:
         parent_depth = _meeseeks_depth.get()
         new_depth = parent_depth + 1
         handle = uuid.uuid4().hex[:8]
 
         resolved_id, warning = self._resolve_agent(agent_id)
-        if warning:
-            await self._emit("warn", handle, resolved_id, warning)
+        if resolved_id is None:
+            # Явный неизвестный/неоднозначный агент — отказ, без подмены.
+            await self._emit("deny", handle, agent_id, warning or "агент не найден")
+            return MeeseeksResult(handle, task, False, "",
+                                  error=warning or "агент не найден",
+                                  agent_id=agent_id, depth=new_depth)
 
         if new_depth > self.max_depth:
             await self._emit("deny", handle, resolved_id, f"предел {self.max_depth}")
@@ -238,7 +254,7 @@ class MeeseeksPool:
                               agent_id, dialog_id, depth, elapsed,
                               thinking_logs, thinking_steps, sources)
 
-    async def spawn_batch(self, tasks: List[str], agent_id: str = "pro",
+    async def spawn_batch(self, tasks: List[str], agent_id: str = DEFAULT_AGENT_ID,
                           timeout: float = 180.0) -> List[MeeseeksResult]:
         coros = [self.spawn(t, agent_id=agent_id, timeout=timeout) for t in tasks]
         return await asyncio.gather(*coros, return_exceptions=False)
@@ -254,7 +270,7 @@ class MeeseeksTool(LocalTool):
         "type": "object",
         "properties": {
             "task": {"type": "string"},
-            "agent_id": {"type": "string", "default": "pro"},
+            "agent_id": {"type": "string", "default": DEFAULT_AGENT_ID},
         },
         "required": ["task"],
     }
@@ -266,7 +282,7 @@ class MeeseeksTool(LocalTool):
         task = (args.get("task") or "").strip()
         if not task:
             return ToolResult(False, "", "Пустая задача")
-        agent_id = args.get("agent_id") or "pro"
+        agent_id = args.get("agent_id") or DEFAULT_AGENT_ID
         r = await self.pool.spawn(task=task, agent_id=agent_id)
         return ToolResult(r.success, r.text or "(пусто)", error=r.error)
 
@@ -280,7 +296,7 @@ class MeeseeksBatchTool(LocalTool):
         "type": "object",
         "properties": {
             "tasks": {"type": "array", "items": {"type": "string"}},
-            "agent_id": {"type": "string", "default": "pro"},
+            "agent_id": {"type": "string", "default": DEFAULT_AGENT_ID},
         },
         "required": ["tasks"],
     }
@@ -292,7 +308,7 @@ class MeeseeksBatchTool(LocalTool):
         raw_tasks = args.get("tasks") or []
         if not isinstance(raw_tasks, list) or not raw_tasks:
             return ToolResult(False, "", "Пустой список")
-        default_agent = args.get("agent_id") or "pro"
+        default_agent = args.get("agent_id") or DEFAULT_AGENT_ID
         known_ids = {a.id for a in registry.list_all()}
         parsed = []
         for t in raw_tasks:

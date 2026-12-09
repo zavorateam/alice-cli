@@ -19,20 +19,25 @@ import logging
 import re
 import sys
 import uuid as _uuid
-from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional, Set, Tuple
 
 import aiohttp
 
 from agents import (
-    AliceAgent, AliceTurnResponse, SuggestionAction, AgentWidget,
+    DEFAULT_AGENT_ID, AliceAgent, AliceTurnResponse, SuggestionAction, AgentWidget,
     ThinkingStep, ensure_agents_registered, registry,
 )
+from agents.discovery import AgentDiscovery
+from agents.errors import AgentDiscoveryError
 from agents.expert import ExpertAgent
 from alice_auth import (
     AliceCredentials, resolve_auth_source, verify_credentials,
 )
 from tools.constants import uuid7, RPC_BASE_URL
 from tools.transport import AliceWsEngine, AliceRpcClient
+
+if TYPE_CHECKING:  # pragma: no cover - только для аннотаций
+    from config.model import ConfigModel
 
 logger = logging.getLogger("alice_manager")
 
@@ -60,15 +65,19 @@ class GenericAppAgent(AliceAgent):
 
 
 class AliceAgentManager:
-    def __init__(self, credentials: AliceCredentials, verbose: bool = False, show_thinking: bool = False):
+    def __init__(self, credentials: AliceCredentials, verbose: bool = False, show_thinking: bool = False,
+                 config: Optional["ConfigModel"] = None):
         self.creds = credentials
         self.verbose = verbose
         self.show_thinking = show_thinking
         self.rpc = AliceRpcClient(self.creds, verbose=self.verbose)
         self.ws = AliceWsEngine(self.creds, verbose=self.verbose, show_thinking=show_thinking)
+        # Нормализованная конфигурация (docs/config-agent-architecture.md §1).
+        # None — работаем на встроенных агентах без пользовательских overrides.
+        self.config = config
 
         self.active_dialog_id: Optional[str] = None
-        self.active_agent_id: str = "pro"
+        self.active_agent_id: str = DEFAULT_AGENT_ID
         self.dialog_prev_req_ids: Dict[str, Optional[str]] = {}
         self.known_dialogs: Set[str] = set()
         self.ephemeral_dialogs: Set[str] = set()
@@ -79,28 +88,22 @@ class AliceAgentManager:
         except Exception as e:
             logger.warning(f"ensure_agents_registered: {e}")
 
-        if not registry._agents.get("expert"):
+        if registry.get_default() is None or not registry.known_ids():
+            raise RuntimeError("Реестр агентов пуст — нечего использовать.")
+
+        # default_agent из конфигурации (§6) — единственный источник значения.
+        if self.config is not None:
+            registry.set_default(self.config.default_agent)
+            self.active_agent_id = registry.get_default().id
+
+        if "expert" not in registry.known_ids():
             try:
                 registry.register(ExpertAgent())
                 logger.info("Registered ExpertAgent (preset=agents_RnServiceAliceExpert)")
             except Exception as e:
                 logger.warning(f"ExpertAgent registration: {e}")
 
-        status, apps, _ = await self.rpc.get_alice_apps()
-        if status == 200:
-            for app in apps:
-                app_id_val = app.get("app_id")
-                app_name_val = app.get("name", "")
-                if not app_id_val:
-                    continue
-                if registry._agents.get(app_id_val):
-                    continue
-                registry.register(GenericAppAgent(
-                    app_id=app_id_val,
-                    name=app_name_val or "Приложение",
-                    aliases=[app_name_val.lower()] if app_name_val else [],
-                    description=app.get("description", ""),
-                ))
+        await self.refresh_discovered_apps()
 
         experts = [a for a in registry.list_all() if a.id == "expert"]
         for e in experts:
@@ -138,6 +141,37 @@ class AliceAgentManager:
             self.known_dialogs.add(self.active_dialog_id)
 
         await self.ws.update_subscriptions(self.active_dialog_id, self.known_dialogs)
+
+    async def refresh_discovered_apps(self) -> int:
+        """Обновить runtime-слой реестра приложениями из RPC (§4, §7).
+
+        Единственный путь попадания discovered apps в реестр. Ошибка RPC
+        пробрасывается вызывающему как AgentDiscoveryError — молчаливого
+        «пустого успеха» нет. Пользовательские overrides из ConfigModel
+        переприменяются внутри `apply_discovery` и не теряются.
+        """
+        overrides = self.config.agents if self.config is not None else None
+        discovery = AgentDiscovery(self.rpc, agent_factory=self._app_agent_factory)
+        try:
+            apps = await discovery.discover()
+        except AgentDiscoveryError as e:
+            logger.error(f"refresh_discovered_apps: discovery упал: {e}")
+            raise
+        count = registry.apply_discovery(apps, overrides)
+        logger.info(f"refresh_discovered_apps: {count} приложений в реестре")
+        return count
+
+    @staticmethod
+    def _app_agent_factory(app: Dict[str, Any]) -> GenericAppAgent:
+        """Фабрика для AgentDiscovery: dict приложения -> GenericAppAgent."""
+        app_id_val = app.get("app_id")
+        app_name_val = app.get("name") or "Приложение"
+        return GenericAppAgent(
+            app_id=app_id_val,
+            name=app_name_val,
+            aliases=[app_name_val.lower()] if app_name_val else [],
+            description=app.get("description", ""),
+        )
 
     async def create_new_dialog(self, agent_id: Optional[str] = None, is_ephemeral: bool = False) -> str:
         agent = registry.get(agent_id or self.active_agent_id)
@@ -239,7 +273,7 @@ class ChatSession:
         # страхует прямые ChatSession(sid, mgr) в тестах.
         self._ephemeral_owner: bool = False
 
-    async def ensure_dialog(self, agent_id: str = "pro") -> str:
+    async def ensure_dialog(self, agent_id: str = DEFAULT_AGENT_ID) -> str:
         async with self._lock:
             if not self.dialog_id:
                 self.dialog_id = await self.manager.create_new_dialog(
@@ -247,7 +281,7 @@ class ChatSession:
                 )
             return self.dialog_id
 
-    async def send_message(self, text: str, agent_id: str = "pro",
+    async def send_message(self, text: str, agent_id: str = DEFAULT_AGENT_ID,
                            is_suggest: bool = False):
         # Один активный запрос на сессию. Второй — SessionConflictError.
         # Проверка и захват _active атомарны относительно event loop

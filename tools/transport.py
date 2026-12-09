@@ -1,6 +1,5 @@
 """WS + RPC транспорт для Alice."""
 
-import argparse
 import asyncio
 import inspect
 import json
@@ -16,8 +15,8 @@ import aiohttp
 import websockets
 from websockets.exceptions import ConnectionClosed
 from agents import (
-    AgentWidget, AliceAgent, AliceTurnResponse, SuggestionAction,
-    ThinkingStep, ensure_agents_registered, registry,
+    DEFAULT_AGENT_ID, AgentWidget, AliceAgent, AliceTurnResponse,
+    SuggestionAction, ThinkingStep, ensure_agents_registered, registry,
 )
 from tools.effective import EffectiveMode, normalize_effective_mode
 from agents.expert import ExpertAgent
@@ -787,7 +786,7 @@ class AliceWsEngine:
                     text_blocks: List[str] = []
                     turn.widgets = []
 
-                    agent = self._active_agents_by_req.get(ref_id) or registry.get("pro")
+                    agent = self._active_agents_by_req.get(ref_id) or registry.get(DEFAULT_AGENT_ID)
 
                     for card in cards:
                         answer_text, thinking_steps, sources = _parse_nsb_card(card)
