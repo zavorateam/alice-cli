@@ -49,12 +49,14 @@ class _FakeSession:
         self._ephemeral_owner = False
         self._active = 0
         self.prompts = []
+        self.agent_ids = []
         self.pending = list(turns)
 
     async def send_message(self, prompt, agent_id="pro", is_suggest=False):
         self._active += 1
         try:
             self.prompts.append(prompt)
+            self.agent_ids.append(agent_id)
             if self.dialog_id is None:
                 self.dialog_id = "dialog-deg-1"
             turn = self.pending.pop(0)
@@ -267,3 +269,45 @@ def test_max_tokens_fields_accepted_and_validated():
             "max_tokens": bad,
         })
         assert rb.status_code == 400, f"bad={bad!r}: {rb.status_code} {rb.text[:200]}"
+
+def test_missing_app_model_routes_to_expert_immediately():
+    """App без приложения на аккаунте уходит на Expert, не дожидаясь таймаута.
+
+    Раньше запрос летел в несуществующий preset и висел до agent.timeout
+    (90 с у alice-legal), хотя каталог уже знал исход после prime.
+    """
+    rpc = _FakeRPC()
+    catalog = ModelCatalog(manager_provider=lambda: _FakeMgr(rpc))
+    asyncio.run(catalog.prime_from_account())
+
+    legal = catalog.get_state("alice-legal")
+    assert legal.status == "degraded"
+    assert "Нейроюрист" in (legal.reason or "")
+    assert catalog.effective_agent_id("alice-legal") == "expert"
+
+    # Приложение установлено — остаётся своим агентом (динамические app-
+    # агенты используют app_id как agent_id).
+    assert catalog.effective_agent_id("alice-troika") == TROIKA_APP
+    # Не-app модели не подменяются.
+    assert catalog.effective_agent_id("alice-base") == "base"
+
+
+def test_effective_agent_id_keeps_agent_when_apps_unknown():
+    """Без успешного get_alice_apps подмены нет — не гадаем вслепую."""
+    catalog = ModelCatalog(manager_provider=lambda: None)
+    assert catalog.effective_agent_id("alice-legal") == "legal"
+
+
+def test_chat_completions_uses_expert_for_missing_app():
+    rpc = _FakeRPC()
+    catalog = ModelCatalog(manager_provider=lambda: _FakeMgr(rpc))
+    asyncio.run(catalog.prime_from_account())
+    session = _FakeSession([_turn("законно")])
+    client = _app(catalog, session)
+
+    r = client.post("/v1/chat/completions", json={
+        "model": "alice-legal",
+        "messages": [{"role": "user", "content": "вопрос"}],
+    })
+    assert r.status_code == 200, r.text[:500]
+    assert session.agent_ids == ["expert"], session.agent_ids

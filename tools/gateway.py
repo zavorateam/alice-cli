@@ -33,44 +33,78 @@ logger = logging.getLogger("alice_gateway")
 APP_AGENT_PRESET = "dialogovo_alice_apps_sticky"
 
 
-MODEL_TO_AGENT: Dict[str, tuple] = {
-    "alice-pro": ("pro", "Pro"),
-    "alice-base": ("base", "Base"),
-    "alice-expert": ("expert", "External"),
-    "alice-deep-research": ("deep_research", "External"),
-    "alice-best-price": ("best_price", "External"),
-    "alice-taxi": ("taxi", "External"),
-    "alice-lavka": ("lavka", "External"),
-    "alice-market": ("market", "External"),
-    "alice-legal": ("legal", "External"),
-    "alice-gas": ("gas", "External"),
-    # Приложения, реально установленные на этом аккаунте (rpc.get_alice_apps).
-    # Их agent_id — UUID приложения; GenericAppAgent регистрируется динамически.
-    "alice-troika": ("38add4b2-979d-4ac9-8689-496b0674b36a", "External"),
-    "alice-steam": ("c01b1a62-d232-4b15-a8b5-dc972e672076", "External"),
-}
-
-# Метаданные для /v1/models: display-имя, тип агента и app_id (для app-моделей).
+# Публичные имена моделей gateway (внешний API: /v1/models).
+# Здесь живут ТОЛЬКО вещи, которых нет у агента: публичный model_id и
+# человекочитаемое display-имя. Тип, mode и app_id берутся из реестра
+# (agents/*.py) через `_agent_meta` — второго объявления этих данных нет.
 MODEL_DISPLAY: Dict[str, Dict[str, Any]] = {
     "alice-pro": {"name": "Alice Pro", "type": "model"},
     "alice-base": {"name": "Alice Base", "type": "model"},
     "alice-expert": {"name": "Alice Expert", "type": "model"},
-    "alice-deep-research": {"name": "Deep Research", "type": "agent"},
-    "alice-best-price": {"name": "Найти дешевле", "type": "agent"},
-    "alice-taxi": {"name": "Яндекс Такси", "type": "app",
-                   "app_id": "b8c1cc34-63d9-439c-96ac-b29d0c00dd49"},
-    "alice-lavka": {"name": "Яндекс Лавка", "type": "app",
-                    "app_id": "70f345ca-f81d-4aeb-8cb2-1c68693c5dc7"},
-    "alice-market": {"name": "Яндекс Маркет", "type": "app",
-                     "app_id": "9562a4ff-bafd-4949-92fa-b9b2206fae4c"},
-    "alice-legal": {"name": "Нейроюрист", "type": "app",
-                    "app_id": "16d44243-2e13-4aee-b6b6-5aabc806eb6d"},
-    "alice-gas": {"name": "Найти АЗС", "type": "app",
-                  "app_id": "d82cfec1-bb01-4c7a-8672-b836dd72ff61"},
+    "alice-deep-research": {"name": "Deep Research", "type": "agent",
+                            "agent_id": "deep_research"},
+    "alice-best-price": {"name": "Найти дешевле", "type": "agent",
+                         "agent_id": "best_price"},
+    "alice-taxi": {"name": "Яндекс Такси", "type": "app"},
+    "alice-lavka": {"name": "Яндекс Лавка", "type": "app"},
+    "alice-market": {"name": "Яндекс Маркет", "type": "app"},
+    "alice-legal": {"name": "Нейроюрист", "type": "app"},
+    "alice-gas": {"name": "Найти АЗС", "type": "app"},
+    # Приложения, реально установленные на этом аккаунте (rpc.get_alice_apps).
+    # Их agent_id — UUID приложения; GenericAppAgent регистрируется динамически.
     "alice-troika": {"name": "Тройка", "type": "app",
-                     "app_id": "38add4b2-979d-4ac9-8689-496b0674b36a"},
+                     "agent_id": "38add4b2-979d-4ac9-8689-496b0674b36a"},
     "alice-steam": {"name": "Steam", "type": "app",
-                    "app_id": "c01b1a62-d232-4b15-a8b5-dc972e672076"},
+                    "agent_id": "c01b1a62-d232-4b15-a8b5-dc972e672076"},
+}
+
+
+def _agent_id_for(model_id: str, display: Dict[str, Any]) -> str:
+    """agent_id модели: явный agent_id > model_id без префикса alice-.
+
+    Статические app-агенты (Такси, Лавка, Маркет, Юрист, АЗС) имеют короткий
+    agent_id, совпадающий с id класса в agents/; UUID приложения — это
+    `app_id` агента, а не его идентификатор.
+    """
+    explicit = display.get("agent_id")
+    if explicit:
+        return str(explicit)
+    return model_id[len("alice-"):] if model_id.startswith("alice-") else model_id
+
+
+def _agent_meta(model_id: str) -> Dict[str, Any]:
+    """Метаданные модели: display-имя из MODEL_DISPLAY + факты из реестра.
+
+    app_id/mode/type агента — единственный источник agents/*.py. Если агент
+    ещё не зарегистрирован (например, приложение не обнаружено), поля просто
+    отсутствуют — подмены другим агентом не происходит.
+    """
+    display = dict(MODEL_DISPLAY.get(model_id, {}))
+    agent_id = _agent_id_for(model_id, display)
+    try:
+        from agents import ensure_agents_registered, registry
+        ensure_agents_registered()  # идемпотентно; нужно, т.к. каталог строится на импорте
+        agent = registry.resolve(agent_id)
+    except Exception:
+        agent = None
+    if agent is not None:
+        display.setdefault("mode", getattr(agent, "mode", "") or "")
+        if getattr(agent, "app_id", None):
+            display.setdefault("app_id", agent.app_id)
+        if not display.get("type"):
+            display["type"] = getattr(agent, "type", "") or ""
+    elif display.get("type") == "app" and display.get("agent_id"):
+        # Приложение ещё не обнаружено (discovery не проходил): для app-моделей
+        # agent_id и есть UUID приложения — отдаём его как app_id, не подменяя
+        # агента другим.
+        display.setdefault("app_id", display["agent_id"])
+    return display
+
+
+# Выводится из MODEL_DISPLAY + реестра — второго объявления app_id/mode нет.
+MODEL_TO_AGENT: Dict[str, tuple] = {
+    mid: (_agent_id_for(mid, display), _agent_meta(mid).get("mode", "External"))
+    for mid, display in MODEL_DISPLAY.items()
 }
 
 
@@ -320,6 +354,41 @@ class ModelCatalog:
     # Деградация: честная видимость fallback'ов Алисы
     # ------------------------------------------------------------------
 
+    def effective_agent_id(self, model_id: str) -> str:
+        """agent_id, которым реально надо отвечать на модель.
+
+        App-модели, приложение которых отсутствует на аккаунте (узнаётся из
+        ``get_alice_apps`` ещё на startup prime), сразу уходят на Expert:
+        иначе запрос улетает в несуществующий preset и висит до
+        ``agent.timeout`` (90 с), хотя исход известен заранее. Expert — тот
+        же fallback-пресет (``agents_RnServiceAliceExpert``), который Алиса
+        и так подставляет сама.
+        """
+        state = self._states.get(model_id)
+        if state is None:
+            return ""
+        if state.status == "degraded" and self._is_app_unavailable(state):
+            return "expert"
+        return state.agent_id
+
+    def _is_app_unavailable(self, state: ModelState) -> bool:
+        """True, если app-приложение модели отсутствует на аккаунте."""
+        agent = self.agent_for_model(state.model_id)
+        display = _agent_meta(state.model_id)
+        is_app = (getattr(agent, "type", "") == "app"
+                  or display.get("type") == "app")
+        if not is_app:
+            return False
+        app_id = str(getattr(agent, "app_id", "") or display.get("app_id") or "")
+        if not app_id or self._apps_status != 200:
+            # Список приложений неизвестен — не подменяем вслепую.
+            return False
+        app_ids = {
+            str(a.get("app_id")) for a in self._available_apps
+            if isinstance(a, dict) and a.get("app_id")
+        }
+        return app_id not in app_ids
+
     def agent_for_model(self, model_id: str):
         """Возвращает зарегистрированного агента модели (или None)."""
         state = self._states.get(model_id)
@@ -354,7 +423,7 @@ class ModelCatalog:
         eff_preset = getattr(eff, "effective_preset", None)
         if agent is None:
             agent = self.agent_for_model(model_id)
-        display = MODEL_DISPLAY.get(model_id, {})
+        display = _agent_meta(model_id)
         if agent is None:
             agent_type = display.get("type") or ""
             agent_name = display.get("name") or model_id
@@ -434,7 +503,7 @@ class ModelCatalog:
             if state.status != "unknown":
                 continue
             agent = self.agent_for_model(state.model_id)
-            display = MODEL_DISPLAY.get(state.model_id, {})
+            display = _agent_meta(state.model_id)
             is_app = (getattr(agent, "type", "") == "app"
                       or display.get("type") == "app")
             app_id = str(getattr(agent, "app_id", "") or display.get("app_id") or "")
@@ -486,7 +555,8 @@ class ModelCatalog:
 
     @staticmethod
     def model_meta(state: ModelState) -> Dict[str, Any]:
-        display = MODEL_DISPLAY.get(state.model_id, {})
+        # Единый резолвер: display-имя из MODEL_DISPLAY + факты из реестра.
+        display = _agent_meta(state.model_id)
         return {
             "agent_id": state.agent_id,
             "display_name": display.get("name") or state.model_id,
@@ -1848,7 +1918,7 @@ def _degraded_notice(catalog: ModelCatalog, model_id: str,
         return None
     state = catalog.get_state(model_id)
     agent = catalog.agent_for_model(model_id)
-    display = MODEL_DISPLAY.get(model_id, {})
+    display = _agent_meta(model_id)
     if agent is not None:
         agent_type = getattr(agent, "type", "") or ""
         name = getattr(agent, "name", None) or display.get("name") or model_id
@@ -1881,7 +1951,7 @@ def _degraded_notice_from_state(catalog: ModelCatalog,
     if state is None or state.status != "degraded":
         return None
     reason = (getattr(state, "reason", None) or "").strip()
-    display = MODEL_DISPLAY.get(model_id, {})
+    display = _agent_meta(model_id)
     name = display.get("name") or model_id
     if display.get("type") == "app":
         m = re.search(r"fallback\s+([A-Za-z0-9_]+)", reason)
@@ -1905,7 +1975,7 @@ def _notice_buffering_needed(catalog: ModelCatalog, model_id: str) -> bool:
     """Нужно ли буферизовать stream, чтобы notice стал первым delta."""
     if not _degraded_notice_enabled():
         return False
-    display = MODEL_DISPLAY.get(model_id, {})
+    display = _agent_meta(model_id)
     if display.get("type") == "app":
         return True
     agent = catalog.agent_for_model(model_id)
@@ -2383,7 +2453,7 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
-        agent_id = state.agent_id
+        agent_id = catalog.effective_agent_id(model) or state.agent_id
         _chat_structured_validator = _structured_output_validator(
             body.get("response_format")
         )
@@ -3064,7 +3134,7 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
 
         response_id = _new_response_id()
         created_at = int(time.time())
-        agent_id = state.agent_id
+        agent_id = catalog.effective_agent_id(model) or state.agent_id
         stream = bool(body.get("stream"))
         store_response = body.get("store", True)  # OpenAI default: True
 
