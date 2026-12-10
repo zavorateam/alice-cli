@@ -54,15 +54,17 @@ logger = logging.getLogger("config.loader")
 
 # --- Python 3.10 compatibility: tomllib -> tomli ---------------------------
 # Единственная точка выбора бэкенда: остальной код импортирует parse_toml.
+_toml_module: Optional[Any]
+_TOML_BACKEND: Optional[str]
 try:  # pragma: no cover - зависит от версии интерпретатора
-    import tomllib as _toml_module  # type: ignore[import-not-found]
+    import tomllib as _toml_module  # type: ignore[import-not-found,no-redef]
     _TOML_BACKEND = "tomllib"
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10
     try:
         import tomli as _toml_module  # type: ignore[import-not-found,no-redef]
         _TOML_BACKEND = "tomli"
     except ModuleNotFoundError:  # pragma: no cover
-        _toml_module = None  # type: ignore[assignment]
+        _toml_module = None
         _TOML_BACKEND = None
 
 TOML_BACKEND = _TOML_BACKEND
@@ -81,6 +83,11 @@ _RE_INCLUDE = re.compile(
     r"[ \t]*(?:#.*)?$"
 )
 _RE_TABLE_HEADER = re.compile(r"^[ \t]*\[(?P<header>[^\[\]]*)\][ \t]*(?:#.*)?$")
+# `files = [...]` внутри таблицы `[include]` (синтаксис §2.2).
+_RE_INCLUDE_TABLE_FILES = re.compile(
+    r"""^[ \t]*(?:files|"files"|'files')[ \t]*=[ \t]*(?P<value>""" + _INCLUDE_ARRAY + r")"
+    r"[ \t]*(?:#.*)?$"
+)
 _RE_TABLE_ARRAY_HEADER = re.compile(r"^[ \t]*\[\[.*\]\][ \t]*(?:#.*)?$")
 _RE_BARE_STRING = re.compile(r"""^([A-Za-z0-9_.~/${}\\:\-]+|\.{1,2}(?:/[^,\s]*)?)$""")
 _QUOTED_STRING = re.compile(r"""^(?P<q>["'])(?P<v>.*)(?P=q)$""")
@@ -217,7 +224,23 @@ def _split_dotted(dotted: str) -> Sequence[str]:
 
 
 def _normalize_dotted(dotted: str) -> str:
-    return ".".join(p for p in (normalize_key(s) for s in _split_dotted(dotted)) if p)
+    """Нормализовать dotted-ключ, СОХРАНЯЯ регистр имён.
+
+    TOML различает `weather` и `Weather` как разные ключи. Приведение к
+    lowercase здесь схлопывало их ещё до parsing, и второй ключ молча
+    терялся (или перетирал первый). Регистр сохраняем; сравнение без учёта
+    регистра — задача отдельного слоя (provenance/валидация), а не
+    идентичности ключа.
+    """
+    return ".".join(p for p in (_strip_quotes(s) for s in _split_dotted(dotted)) if p)
+
+
+def _strip_quotes(part: str) -> str:
+    """Убрать обрамляющие кавычки TOML-ключа (``"a b"`` -> ``a b``)."""
+    text = part.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        return text[1:-1]
+    return text
 
 
 def _update_context(context: Tuple[str, ...], header: str) -> Tuple[str, ...]:
@@ -237,6 +260,11 @@ def _update_context(context: Tuple[str, ...], header: str) -> Tuple[str, ...]:
     if context[:len(names)] == names:
         return context
     return names
+
+
+def _is_include_header(name: str) -> bool:
+    """Заголовок ``[include]`` (с кавычками или без) — директива, не таблица."""
+    return _normalize_dotted(name).lower() == "include"
 
 
 def _key_part(line: str) -> Optional[str]:
@@ -271,6 +299,94 @@ def _rewrite_key(line: str, new_key: str) -> str:
     return new_key + stripped[len(old_key):]
 
 
+def _bracket_depth(line: str) -> int:
+    """Баланс `[` и `]` в строке, БЕЗ учёта строковых литералов и комментариев.
+
+    Иначе ломались бы два законных случая TOML:
+
+    * путь вида `"a].toml"` — скобка внутри строки;
+    * комментарий вида `# [важно]` — скобка внутри комментария (иначе глубина
+      становится ненулевой и «многострочный массив» съедает файл до EOF).
+    """
+    depth = 0
+    quote: Optional[str] = None
+    escaped = False
+    for ch in line:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote == '"':
+            escaped = True
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        # Вне строки `#` начинает комментарий до конца строки: скобки в нём
+        # не влияют на структуру документа.
+        if ch == "#":
+            break
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+    return depth
+
+
+def _strip_comment(line: str) -> str:
+    """Убрать `#`-комментарий, не затрагивая `#` внутри строковых литералов.
+
+    Нужно при склейке многострочного массива: после объединения строк в одну
+    комментарий из середины массива «съел» бы остаток (`["ls",  # note "cat"]`),
+    и валидный TOML переставал разбираться.
+    """
+    quote: Optional[str] = None
+    escaped = False
+    for index, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote == '"':
+            escaped = True
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "#":
+            return line[:index]
+    return line
+
+
+def _starts_multiline_array(line: str) -> bool:
+    """Строка открывает многострочный массив (`key = [` без закрытия)."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in stripped:
+        return False
+    if _key_part(line) is None:
+        return False
+    return _bracket_depth(line) > 0
+
+
+def _match_include(line: str, context: Tuple[str, ...]) -> Optional["re.Match"]:
+    """Распознать директиву include в обоих поддерживаемых написаниях.
+
+    Единственная точка правды о синтаксисе include: и обычный разбор, и
+    склейка многострочных массивов обязаны отвечать одинаково.
+    """
+    if context in ((), ("include",)):
+        match = _RE_INCLUDE.match(line)
+        if match is not None:
+            return match
+    if context == ("include",):
+        return _RE_INCLUDE_TABLE_FILES.match(line)
+    return None
+
+
 def _is_include_key(line: str) -> bool:
     """Строка объявляет ``include`` (любое значение) в корневом контексте?"""
     key = _key_part(line)
@@ -282,6 +398,7 @@ def _plan(text: str, path: Path) -> List[_Entry]:
     entries: List[_Entry] = []
     lines = text.splitlines()
     context: Tuple[str, ...] = ()
+    in_include_table = False
     i = 0
     while i < len(lines):
         line = lines[i]
@@ -309,6 +426,23 @@ def _plan(text: str, path: Path) -> List[_Entry]:
         header = _RE_TABLE_HEADER.match(line)
         if header is not None:
             name = header.group("header").strip()
+            # `[include]` — ДИРЕКТИВА, а не таблица данных. В TOML ключи после
+            # неё формально принадлежат include, но пользователь ожидает, что
+            # `default_agent = ...` под `[include]` останется корневым ключом.
+            # Без этого настройки молча терялись (§0.5: без тихих потерь).
+            if _is_include_header(name):
+                # `[include]` — директива, а не таблица данных. Ключи внутри неё
+                # (files) не попадают в конфигурацию, поэтому контекст данных
+                # остаётся корневым: иначе `default_agent` после `[include]`
+                # молча терялся (§0.5). Отдельный флаг нужен, чтобы `files`
+                # всё-таки распознавался как директива.
+                in_include_table = True
+                entries.append(_Entry("header", line, path,
+                                      dotted="include", header_raw=name,
+                                      context=()))
+                i += 1
+                continue
+            in_include_table = False
             context = _update_context(context, name)
             entries.append(_Entry("header", line, path,
                                   dotted=".".join(context),
@@ -321,14 +455,47 @@ def _plan(text: str, path: Path) -> List[_Entry]:
             i += 1
             continue
 
-        match = _RE_INCLUDE.match(line)
-        if match is not None and not context:
-            entries.append(_Entry("include", line, path,
-                                  dotted=match.group("value"), context=context))
+        # Многострочный массив значений: `aliases = [\n  "a",\n]`. Склейка
+        # нужна в ЛЮБОЙ таблице, а не только в [include]: иначе хвостовые
+        # строки массива становились самостоятельными kv-записями и ломали
+        # парсинг (`aliases = []` + висячие `"a",`).
+        if (_starts_multiline_array(line)):
+            block = [line]
+            # Считаем скобки по НАКОПЛЕННОМУ тексту: строка `"a",` сама по
+            # себе не содержит `[`, и проверка по последней строке
+            # останавливала склейку на середине массива.
+            depth = _bracket_depth(line)
+            while depth > 0 and i + 1 < len(lines):
+                i += 1
+                block.append(lines[i])
+                depth += _bracket_depth(lines[i])
+            joined = " ".join(_strip_comment(part).strip() for part in block)
+            match_multi = _match_include(
+                joined, ("include",) if in_include_table else context
+            )
+            if match_multi is not None:
+                entries.append(_Entry("include", joined, path,
+                                      dotted=match_multi.group("value"), context=context))
+                i += 1
+                continue
+            # Не include — обычный многострочный массив значений.
+            entries.append(_Entry("kv", joined, path,
+                                  dotted=_join(context, _normalize_dotted(_key_part(line) or "")),
+                                  context=context))
             i += 1
             continue
-        # `include` вне корня (внутри таблицы) — fail fast: иначе директива
-        # молча станет обычным ключом и файл не подключится (тихая ошибка).
+
+        # Единая проверка директивы include для обоих написаний (§2.2):
+        #   include = [...]            — в корне или внутри [include];
+        #   files = [...]              — только внутри [include].
+        include_match = _match_include(line, ("include",) if in_include_table else context)
+        if include_match is not None:
+            entries.append(_Entry("include", line, path,
+                                  dotted=include_match.group("value"), context=context))
+            i += 1
+            continue
+        # `include` вне допустимого места — fail fast: иначе директива молча
+        # станет обычным ключом и файл не подключится (тихая ошибка).
         if _is_include_key(line):
             where = ".".join(context) if context else "<root>"
             raise ConfigIncludeError(
@@ -354,7 +521,37 @@ def _plan(text: str, path: Path) -> List[_Entry]:
         dotted = _join(context, _normalize_dotted(key)) if key else ""
         entries.append(_Entry("kv", line, path, dotted=dotted, context=context))
         i += 1
+    # Дубликат ключа ВНУТРИ одного файла — синтаксическая ошибка TOML
+    # (`Cannot overwrite a value`). Include-семантика «последнее побеждает»
+    # к этому случаю не относится: там ключи приходят из РАЗНЫХ файлов.
+    # Проверка стоит здесь, до развёртки include, поэтому повторное
+    # подключение одного файла по-прежнему законно.
+    _reject_in_file_duplicates(entries, path)
     return entries
+
+
+def _reject_in_file_duplicates(entries: List[_Entry], path: Path) -> None:
+    """Запретить повторное объявление ключа в пределах одного файла (§2.2 п.11).
+
+    Без этой проверки невалидный TOML молча принимался: `_dedupe` схлопывал
+    дубликаты, не различая «пришло из другого include-файла» и «дважды
+    написано в одном файле».
+    """
+    # Только пары «ключ = значение»: повторный заголовок таблицы (`[a]` дважды)
+    # — валидный TOML (таблица до-объявляется), и `[include]` тоже может
+    # встретиться несколько раз. Запрещено именно повторное ЗНАЧЕНИЕ ключа,
+    # на котором tomllib падает с `Cannot overwrite a value`.
+    seen: Dict[str, int] = {}
+    for entry in entries:
+        if entry.kind == "kv" and entry.dotted:
+            seen[entry.dotted] = seen.get(entry.dotted, 0) + 1
+    for dup_key, count in seen.items():
+        if count > 1:
+            raise ConfigParseError(
+                f"ключ «{dup_key}» объявлен {count} раза в одном файле "
+                f"(TOML это запрещает)",
+                path,
+            )
 
 
 def _join(context: Tuple[str, ...], key: str) -> str:
@@ -364,7 +561,19 @@ def _join(context: Tuple[str, ...], key: str) -> str:
 
 
 def _render(entries: List[_Entry], *, context: Tuple[str, ...] = ()) -> List[str]:
-    """Собрать план в текст, соблюдая ограничения TOML.
+    """Собрать план в текст (без информации об источнике строк)."""
+    return [text for text, _ in _render_with_origins(entries, context=context)]
+
+
+def _render_with_origins(entries: List[_Entry], *,
+                         context: Tuple[str, ...] = ()) -> List[Tuple[str, Optional[Path]]]:
+    """Собрать план в текст, сохранив для каждой строки файл-источник.
+
+    Пара путей нужна только диагностике ошибок парсинга; обычный рендер
+    (`_render`) отдаёт чистые строки. Две функции вместо флага с `Any`:
+    тип возврата известен на каждом вызове (Python Hardened §1).
+
+    План перегруппировывается, соблюдая ограничения TOML:
 
     TOML запрещает объявлять таблицу дважды, а после подстановки include
     повторные заголовки неизбежны (``[agents.pro]`` и в include-файле, и в
@@ -385,6 +594,7 @@ def _render(entries: List[_Entry], *, context: Tuple[str, ...] = ()) -> List[str
     order: List[Tuple[str, ...]] = []
     buckets: Dict[Tuple[str, ...], List[_Entry]] = {}
     headers: Dict[Tuple[str, ...], str] = {}
+    headers_path: Dict[Tuple[str, ...], Optional[Path]] = {}
     trailing: List[_Entry] = []
 
     # Пути, у которых есть собственная таблица в этом документе.
@@ -433,6 +643,7 @@ def _render(entries: List[_Entry], *, context: Tuple[str, ...] = ()) -> List[str
                 buckets[target] = []
             if target not in headers:
                 headers[target] = entry.text
+                headers_path[target] = entry.path
             continue
         if entry.kind == "kv" and entry.dotted:
             parent = entry.context
@@ -452,17 +663,23 @@ def _render(entries: List[_Entry], *, context: Tuple[str, ...] = ()) -> List[str
         for cut in range(1, len(parts)):
             declared.add(parts[:cut])
 
-    out: List[str] = _dedupe(root_entries, declared)
+    # Пары (текст, файл-источник): путь нужен, чтобы ошибка парсера
+    # указывала на include-файл, а не на корневой (§2.2 п.9).
+    out: List[Tuple[str, Optional[Path]]] = []
+    for entry in _dedupe(root_entries, declared):
+        out.append((entry.text, entry.path))
     for target in order:
         if target in headers:
-            out.append(headers[target])
-        out.extend(_dedupe(buckets[target], declared))
-    out.extend(entry.text for entry in trailing)
+            out.append((headers[target], headers_path.get(target)))
+        for entry in _dedupe(buckets[target], declared):
+            out.append((entry.text, entry.path))
+    for entry in trailing:
+        out.append((entry.text, entry.path))
     return out
 
 
-def _dedupe(entries: List[_Entry], declared: Optional[set] = None) -> List[str]:
-    """Схлопнуть повторные объявления одного ключа.
+def _dedupe(entries: List[_Entry], declared: Optional[set] = None) -> List[_Entry]:
+    """Схлопнуть повторные объявления одного ключа, СОХРАНИВ origin.
 
     Дословная текстовая подстановка даёт дубликаты ключей (TOML их не
     допускает). Семантика совпадает с merge в doc §3:
@@ -470,11 +687,21 @@ def _dedupe(entries: List[_Entry], declared: Optional[set] = None) -> List[str]:
     * ``agents.<id>.aliases`` — объединение с дедупликацией (пользователь
       добавляет алиас, не переписывая встроенные);
     * остальные ключи — побеждает последнее объявление.
+
+    Возвращаются записи, а не строки: путь к файлу-источнику берётся из самой
+    записи, поэтому диагностика ошибки указывает на реальный файл даже когда
+    одинаковый текст встречается в нескольких (сопоставление по тексту этого
+    не гарантировало).
     """
     position: Dict[str, int] = {}
-    ordered: List[str] = []
+    ordered: List[_Entry] = []
     merged_aliases: Dict[str, List[str]] = {}
     merged_tables: Dict[str, Dict[str, Any]] = {}
+    # Ключ -> файл, где он впервые объявлен. Дубликат ВНУТРИ одного файла —
+    # синтаксическая ошибка TOML (`Cannot overwrite a value`), и её нельзя
+    # «схлопывать»: иначе невалидный TOML молча принимается, а пользователь
+    # не узнаёт об опечатке. Схлопывание законно только между РАЗНЫМИ файлами
+    # (это и есть семантика include: последнее объявление побеждает).
     for entry in entries:
         key = entry.dotted
         if key and is_union_list(key):
@@ -484,36 +711,46 @@ def _dedupe(entries: List[_Entry], declared: Optional[set] = None) -> List[str]:
                 if value not in bucket:
                     bucket.append(value)
             rendered = _replace_array(entry.text, bucket)
+            updated = _replace_text(entry, rendered)
             if key in position:
-                ordered[position[key]] = rendered
+                ordered[position[key]] = updated
             else:
                 position[key] = len(ordered)
-                ordered.append(rendered)
+                ordered.append(updated)
             continue
         # Инлайн-таблица должна deep-merge'иться так же, как эквивалентная
         # форма `[a.b]` (doc §3: словари объединяются). Иначе два написания
         # одной конфигурации давали бы разные результаты.
         inline = None
         if key and not (declared and tuple(key.split(".")) in declared):
-            inline = _parse_inline_table(entry.text)
+            inline = _parse_inline_table(entry.text, entry.path)
         if inline is not None:
             bucket_tbl = merged_tables.get(key)
             if bucket_tbl is None:
                 merged_tables[key] = dict(inline)
                 rendered = _render_inline_table(_local_key(entry), merged_tables[key])
                 position[key] = len(ordered)
-                ordered.append(rendered)
+                ordered.append(_replace_text(entry, rendered))
             else:
                 _deep_merge_dict(bucket_tbl, inline)
-                ordered[position[key]] = _render_inline_table(_local_key(entry), bucket_tbl)
+                ordered[position[key]] = _replace_text(
+                    entry, _render_inline_table(_local_key(entry), bucket_tbl)
+                )
             continue
         if key and key in position:
-            ordered[position[key]] = entry.text
+            ordered[position[key]] = entry
             continue
         if key:
             position[key] = len(ordered)
-        ordered.append(entry.text)
+        ordered.append(entry)
     return ordered
+
+
+def _replace_text(entry: _Entry, text: str) -> _Entry:
+    """Копия записи с новым текстом (origin и dotted сохраняются)."""
+    return _Entry(entry.kind, text, entry.path,
+                  dotted=entry.dotted, header_raw=entry.header_raw,
+                  context=entry.context)
 
 
 def _local_key(entry: "_Entry") -> str:
@@ -524,17 +761,21 @@ def _local_key(entry: "_Entry") -> str:
     return _normalize_dotted(key)
 
 
-def _parse_inline_table(line: str) -> Optional[Dict[str, Any]]:
-    """Разобрать `key = { ... }` в dict. None — если это не инлайн-таблица."""
+def _parse_inline_table(line: str,
+                        source: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Разобрать `key = { ... }` в dict.
+
+    ``None`` — только если строка синтаксически не является инлайн-таблицей.
+    Битый TOML внутри фигурных скобок не проглатывается: ``parse_toml`` уже
+    оборачивает его в ``ConfigParseError`` с указанием файла, и пользователь
+    должен увидеть настоящую причину, а не молчаливое «не таблица».
+    """
     if "=" not in line:
         return None
     raw = line.split("=", 1)[1].strip()
     if not (raw.startswith("{") and raw.endswith("}")):
         return None
-    try:
-        parsed = parse_toml(f"__v__ = {raw}\n")
-    except Exception:
-        return None
+    parsed = parse_toml(f"__v__ = {raw}\n", source=source)
     value = parsed.get("__v__")
     return value if isinstance(value, dict) else None
 
@@ -651,8 +892,10 @@ class ConfigLoader:
         sources: List[Path] = []
         provenance: Dict[str, Path] = {}
         entries = self._plan_file(root, (), sources, provenance, context=())
-        text = "\n".join(_render(entries)) + "\n"
-        raw = parse_toml(text, source=root)
+        origins = _render_with_origins(entries)
+        lines = [str(t) for t, _ in origins]
+        text = "\n".join(lines) + "\n"
+        raw = _parse_rendered(text, [p for _, p in origins], root)
         model = validate_config(raw, provenance)
         return _with_sources(model, tuple(sources))
 
@@ -737,10 +980,19 @@ class ConfigLoader:
                    *, context: Tuple[str, ...]) -> List[_Entry]:
         """Развернуть include в плане: фрагменты остаются в точке включения."""
         planned = _plan(text, path)
-        _record_provenance(planned, path, provenance)
         result: List[_Entry] = []
         for entry in planned:
+            # Заголовок `[include]` — часть директивы, а не таблица данных:
+            # без фильтра его ключ (`files`) уезжал в готовую конфигурацию.
+            if entry.kind == "header" and _is_include_header(entry.header_raw or ""):
+                continue
             if entry.kind != "include":
+                # Provenance пишется В ПОРЯДКЕ ПРИМЕНЕНИЯ: сначала include-файлы
+                # (они применяются раньше), затем ключи включающего файла.
+                # Раньше корневой файл записывался целиком до развёртки include,
+                # и его ключи проигрывали фрагментам, хотя значение побеждало
+                # именно корневое.
+                _record_provenance([entry], path, provenance)
                 result.append(entry)
                 continue
             values = _parse_include_value(entry.dotted, path)
@@ -757,10 +1009,46 @@ class ConfigLoader:
         return result
 
 
+_RE_TOML_ERROR_POS = re.compile(r"at line (?P<line>\d+), column (?P<col>\d+)")
+
+
+def _parse_rendered(text: str, origins: List[Optional[Path]],
+                    root: Path) -> Dict[str, Any]:
+    """Разобрать подставленный текст, указывая РЕАЛЬНЫЙ файл-виновник.
+
+    После текстовой подстановки номера строк относятся к собранному документу,
+    поэтому ошибка в include-файле сообщалась бы про корневой файл (§2.2 п.9).
+    Здесь позиция из сообщения парсера переводится обратно в исходный файл.
+    """
+    try:
+        return parse_toml(text, source=root)
+    except ConfigParseError as exc:
+        origin = _origin_for_line(exc, origins)
+        if origin is None or origin == root:
+            raise
+        detail = str(exc).split(" (файл:", 1)[0]
+        raise ConfigParseError(detail, origin) from exc
+
+
+def _origin_for_line(exc: "ConfigParseError",
+                     origins: List[Optional[Path]]) -> Optional[Path]:
+    """Файл, из которого пришла строка, указанная в сообщении парсера."""
+    match = _RE_TOML_ERROR_POS.search(str(exc))
+    if match is None:
+        return None
+    line_no = int(match.group("line"))
+    if 1 <= line_no <= len(origins):
+        candidate = origins[line_no - 1]
+        if candidate is not None:
+            return Path(candidate)
+    return None
+
+
 def _with_sources(model: ConfigModel, sources: Tuple[Path, ...]) -> ConfigModel:
     """Вернуть копию модели с проставленными sources."""
     return ConfigModel(
         agents=model.agents,
+        agent_mapping=model.agent_mapping,
         default_agent=model.default_agent,
         shell=model.shell,
         files=model.files,
@@ -775,15 +1063,19 @@ def _record_provenance(entries: List[_Entry], path: Path,
                        provenance: Dict[str, Path]) -> None:
     """Записать «место объявления» ключей из плана одного файла.
 
-    Точные значения перезаписывает валидатор (merge учитывает include-файлы
-    как применённые раньше включающего файла). Здесь фиксируются лишь ключи,
-    которые в итоговом dict могли не остаться (например, пустые таблицы).
+    Перезапись, а не `setdefault`: семантика значений — «последнее объявление
+    побеждает» (так же работает merge_configs в schema.py), поэтому и в
+    диагностике должен фигурировать файл-победитель. С `setdefault` ключ
+    `agents.pro.name`, объявленный и в a.toml, и в b.toml, приписывался
+    a.toml, хотя значение приходило из b.toml.
+
+    Точные значения всё равно перезаписывает валидатор (merge учитывает
+    include-файлы как применённые раньше включающего файла). Здесь фиксируются
+    лишь ключи, которые в итоговом dict могли не остаться (пустые таблицы).
     """
     for entry in entries:
-        if entry.kind == "header" and entry.dotted:
-            provenance.setdefault(entry.dotted, path)
-        elif entry.kind == "kv" and entry.dotted:
-            provenance.setdefault(entry.dotted, path)
+        if entry.kind in ("header", "kv") and entry.dotted:
+            provenance[entry.dotted] = path
 
 
 __all__ = [

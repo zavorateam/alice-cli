@@ -12,7 +12,7 @@ import shlex
 import signal
 import tempfile
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger("local_tools")
 MAX_OUTPUT_BYTES = 8192
@@ -25,6 +25,10 @@ _SECRET_ENV_MARKERS = (
     "ALICE_", "YANDEX", "TOKEN", "SECRET", "COOKIE", "PASSWORD", "PASSWD",
     "API_KEY", "APIKEY", "CREDENTIAL", "AWS_", "PRIVATE_KEY",
     "SSH_AUTH_SOCK", "GPG_AGENT", "DSH_",
+    # `*_PASS` (DB_PASS, MYSQL_PASS), `*_AUTH` (MY_AUTH, AUTH_HEADER) и
+    # `*_SESSION*` (SESSION_ID, SESSION_TOKEN) — такие же секреты, но
+    # прежний список их пропускал в дочерний процесс.
+    "PASS", "AUTH", "SESSION", "BEARER", "JWT", "SIGNATURE", "SALT",
 )
 
 
@@ -629,7 +633,8 @@ class LocalToolRegistry:
         return len(client.tools)
 
     def describe_for_prompt(self, max_chars: int = 4000) -> str:
-        parts, total = [], 0
+        parts: List[str] = []
+        total = 0
         for tool in self.tools.values():
             line = tool.describe()
             if total + len(line) > max_chars:
@@ -653,6 +658,42 @@ class LocalToolRegistry:
             await c.close()
 
 
+if TYPE_CHECKING:  # pragma: no cover - только для аннотаций
+    from config.model import ConfigModel
+
+_TOML_TOOL_SECTIONS: Tuple[str, ...] = ("shell", "files")
+
+
+def _merge_toml_sections(cfg: Dict[str, Any],
+                         config: Optional["ConfigModel"]) -> Dict[str, Any]:
+    """Наложить секции ``[shell]``/``[files]`` из TOML поверх JSON-конфига.
+
+    TOML — основной формат, JSON — legacy, поэтому при совпадении ключа
+    побеждает TOML. Секция сливается, только если она непуста в TOML: пустой
+    ``[files]`` не должен включать файловые инструменты сам по себе — их
+    включает наличие хотя бы одного ключа в секции.
+
+    Args:
+        cfg: JSON-конфиг (не мутируется; возвращается новая копия).
+        config: ``ConfigModel`` или ``None``.
+
+    Returns:
+        Новый dict с наложенными TOML-секциями.
+    """
+    from config.model import merge_toml_over_legacy
+
+    merged: Dict[str, Any] = dict(cfg)
+    if config is None:
+        return merged
+    for section in _TOML_TOOL_SECTIONS:
+        base = merged.get(section)
+        legacy = base if isinstance(base, Mapping) else {}
+        # Единое правило «TOML поверх JSON» — в config.model, чтобы не
+        # держать вторую копию в этом модуле (§0.1 DRY).
+        merged[section] = merge_toml_over_legacy(legacy, config, section)
+    return merged
+
+
 async def load_tools_from_config_async(config_path: str,
                                        config=None) -> LocalToolRegistry:
     """Загрузить локальные инструменты из JSON-конфига и TOML ConfigModel.
@@ -667,6 +708,11 @@ async def load_tools_from_config_async(config_path: str,
     if config_path and os.path.exists(config_path):
         with open(config_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
+
+    # TOML — основной формат, JSON — legacy. Секции [shell]/[files] из
+    # ConfigModel накладываются поверх JSON по ключам (TOML побеждает),
+    # иначе пользователь пишет конфигурацию, а она молча игнорируется.
+    cfg = _merge_toml_sections(cfg, config)
 
     sc = cfg.get("shell") or {}
     if sc.get("enabled", True):

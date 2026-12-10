@@ -15,7 +15,10 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:  # pragma: no cover - только для аннотаций
+    from config.model import ConfigModel
 
 try:
     import readline
@@ -27,7 +30,14 @@ except ImportError:
 
 from agents import DEFAULT_AGENT_ID, SuggestionAction, registry
 from agents.base import ThinkingStep
-from agents.errors import AgentAmbiguousError, AgentNotFoundError
+from agents.errors import (
+    AgentAliasConflictError,
+    AgentConfigError,
+    AgentAmbiguousError,
+    AgentDiscoveryError,
+    AgentError,
+    AgentNotFoundError,
+)
 from alice_server import AliceAgentManager, AliceTurnResponse
 from alice_auth import load_credentials_with_cookies, verify_credentials
 
@@ -141,8 +151,11 @@ class AliceCliSession:
         meeseeks_pool=None,
         yolo: bool = False,
         show_thinking: bool = False,
+        config=None,
     ):
         self.manager = manager
+        # Единственный источник пользовательских имён/aliases (§0.2).
+        self.config = config
         self.current_agent = default_agent
         self.is_ephemeral = ephemeral
         self.dialog_id = manager.active_dialog_id
@@ -168,6 +181,7 @@ class AliceCliSession:
             "/tools", "tools", "/exec", "exec", "/attach", "attach",
             "/yolo", "yolo", "/expert", "expert",
             "/meeseeks", "meeseeks", "/meeseeks-batch", "meeseeks-batch",
+            "/get-agents", "get-agents",
             "/clear", "clear", "/exit", "exit", "/bye", "bye",
         ]
         agents = list(registry.all_aliases().keys())
@@ -207,7 +221,8 @@ class AliceCliSession:
         print(f"""
 {BOLD}Команды:{RESET}
   {ACCENT_CYAN}list{RESET} (agents)              Список агентов
-  {ACCENT_CYAN}agent <имя>{RESET}              Переключить (pro / base / expert / deep_research)
+  {ACCENT_CYAN}get-agents{RESET}                Обновить агентов из Яндекса и показать таблицу
+  {ACCENT_CYAN}agent <имя>{RESET}              Переключить (id, alias или имя из конфигурации)
   {ACCENT_CYAN}expert{RESET}                   Переключить в Эксперт
   {ACCENT_CYAN}new{RESET}                      Новый диалог
   {ACCENT_CYAN}ephemeral on|off{RESET}         Авто-удаление
@@ -390,7 +405,9 @@ class AliceCliSession:
         try:
             result = await self.manager.ws.upload_file(arg)
         except Exception as e:
-            print(f"\033[31m[Ошибка]: {e}{RESET}")
+            # Верхний уровень интерактивной команды: сессия не должна падать
+            # из-за одного действия, но тип ошибки виден пользователю (§4).
+            print(f"\033[31m[Ошибка]: {type(e).__name__}: {e}{RESET}")
             return
         if not result:
             print(f"\033[31m[Не удалось загрузить]{RESET}")
@@ -414,6 +431,126 @@ class AliceCliSession:
             print(f"{TEXT_MUTED}YOLO OFF{RESET}")
         else:
             print(f"{TEXT_MUTED}yolo: {self.yolo}{RESET}")
+
+    async def _cmd_get_agents(self):
+        """Обновить агентов актуальным RPC-запросом и показать таблицу (§3.1).
+
+        Ошибка RPC не маскируется: при недоступности Яндекса команда сообщает
+        об этом и НЕ выдаёт прежний реестр за свежий результат (§0.5).
+        """
+        print(f"{TEXT_MUTED}Запрашиваю приложения аккаунта…{RESET}")
+        try:
+            added = await self.manager.refresh_discovered_apps()
+        except AgentDiscoveryError as exc:
+            # Причина уже в exc (status/details); реестр не тронут.
+            print(
+                f"{ALICE_RED}✗{RESET} Не удалось получить агентов: {exc}. "
+                f"{TEXT_MUTED}Данные реестра не обновлены.{RESET}"
+            )
+            return
+        except AgentAliasConflictError as exc:
+            print(
+                f"{ALICE_RED}✗{RESET} Конфликт alias '{exc.key}': "
+                f"'{exc.existing_id}' и '{exc.incoming_id}'. "
+                f"{TEXT_MUTED}Исправьте [agents.mapping]/[agents.overrides] "
+                f"в конфигурации.{RESET}"
+            )
+            return
+        except AgentConfigError as exc:
+            print(
+                f"{ALICE_RED}✗{RESET} Неверная конфигурация агентов: {exc}. "
+                f"{TEXT_MUTED}Проверьте [agents.mapping] и [agents.overrides].{RESET}"
+            )
+            return
+        except AgentError as exc:
+            # Прочие доменные ошибки агентов (невалидный mapping, неизвестный
+            # id и т.п.) не должны вылетать трейсбеком из интерактивной команды.
+            print(
+                f"{ALICE_RED}✗{RESET} Ошибка реестра агентов: {exc}. "
+                f"{TEXT_MUTED}Проверьте секции [agents.mapping] и "
+                f"[agents.overrides].{RESET}"
+            )
+            return
+
+        self._print_agents_detail()
+        print(f"{ACCENT_GREEN}✓{RESET} Обновлено приложений: {BOLD}{added}{RESET}, "
+              f"всего агентов: {len(registry.known_ids())}")
+
+    def _print_agents_detail(self):
+        """Таблица агентов со всеми полями §3.1.
+
+        id, имя Яндекса, пользовательское имя, aliases, тип, источник регистрации
+        и статус доступности.
+        """
+        headers = ("ID", "ИМЯ ЯНДЕКСА", "ИМЯ (TOML)", "ALIASES", "ТИП",
+                   "ИСТОЧНИК", "ДОСТУПЕН")
+        print(f"\n{BOLD}{headers[0]:<38} {headers[1]:<24} {headers[2]:<16} "
+              f"{headers[3]:<30} {headers[4]:<7} {headers[5]:<11} {headers[6]}{RESET}")
+        print(f"{TEXT_MUTED}{'─' * 148}{RESET}")
+        for agent in registry.list_all():
+            override = self.config.agent_override(agent.id) if self.config else None
+            # Колонка называется «ИМЯ (TOML)», но `—` значит «в TOML не
+            # переопределено», а не «имени нет»: фактическое имя агента уже
+            # показано в колонке «ИМЯ ЯНДЕКСА».
+            user_name = (override.name if override and override.name else "") or "—"
+            # None — агент не найден в реестре; для существующего id не бывает,
+            # но подстраховка дешевле, чем «None» в колонке.
+            source = registry.source_of(agent.id) or "—"
+            atype = (getattr(agent, "type", "") or "").upper()
+            color = ACCENT_GREEN if atype == "APP" else (
+                ACCENT_CYAN if atype == "AGENT" else BOLD
+            )
+            marker = f"{ALICE_RED}●{RESET}" if agent.id == self.current_agent else " "
+            # Пользовательские aliases из TOML показываем вместе с встроенными,
+            # но помечаем: так видно, откуда взялся ключ.
+            base_aliases = [a for a in (getattr(agent, "aliases", None) or []) if isinstance(a, str)]
+            toml_aliases = list(override.aliases) if override else []
+            shown = base_aliases + [a for a in toml_aliases if a not in base_aliases]
+            alias_text = ", ".join(shown)[:29] if shown else "—"
+            yandex_name = (getattr(agent, "name", "") or "—")[:23]
+            # Статус доступности: агент есть в runtime-реестре и у него задан
+            # фактический id. «нет» — запись есть, но вызвать её нельзя
+            # (например, приложение аккаунта исчезло и остался только mapping).
+            available = self._agent_availability(agent, source)
+            print(f"{marker}{color}{agent.id:<37}{RESET} {yandex_name:<24} "
+                  f"{user_name:<16} {alias_text:<30} {atype:<7} {source:<11} "
+                  f"{available}")
+        print()
+        self._warn_unresolved_mappings()
+
+    @staticmethod
+    def _agent_availability(agent: Any, source: str) -> str:
+        """Статус доступности агента для колонки «ДОСТУПЕН» (§3.1).
+
+        ``да`` — запись живая: у агента есть фактический id, и он принадлежит
+        слою реестра (встроенный или обнаруженный), а не только mapping-ключу.
+        ``нет`` — id пустой либо запись не относится ни к одному слою: вызвать
+        такой агент нельзя, и пользователь должен это видеть, а не узнавать из
+        ошибки при переключении.
+        """
+        agent_id = str(getattr(agent, "id", "") or "").strip()
+        if not agent_id:
+            return f"{ALICE_RED}нет{RESET}"
+        if source not in ("builtin", "discovered"):
+            return f"{ACCENT_YELLOW}нет{RESET}"
+        return f"{ACCENT_GREEN}да{RESET}"
+
+    def _warn_unresolved_mappings(self) -> None:
+        """Показать mapping-ключи, чья цель не найдена среди агентов.
+
+        `set_mapping` принимает такой ключ молча (fail fast происходит только
+        при `resolve`), поэтому без этого предупреждения пользователь видит
+        успешный `get-agents`, а затем получает AgentNotFoundError от
+        `agent <alias>` и не понимает причины.
+        """
+        unresolved = registry.unresolved_mappings()
+        if not unresolved:
+            return
+        print(f"{ALICE_RED}⚠{RESET} Ключи [agents.mapping] без найденного агента "
+              f"{TEXT_MUTED}(проверьте UUID — возможно, приложение удалено){RESET}")
+        for alias, target in unresolved.items():
+            print(f"  {alias} → {target}")
+        print()
 
     async def _cmd_meeseeks(self, arg: str):
         if not self.meeseeks_pool:
@@ -616,7 +753,8 @@ class AliceCliSession:
             sys.stdout.write("\r\033[2K")
             print(f"\n{TEXT_MUTED}[Запрос прерван по Ctrl+C]{RESET}\n")
         except Exception as e:
-            print(f"\n\033[31m[Ошибка]: {e}{RESET}")
+            # Граница хода: печатаем и остаёмся в цикле — падать нельзя.
+            print(f"\n\033[31m[Ошибка]: {type(e).__name__}: {e}{RESET}")
 
     async def _execute_turn_expert(self, user_text: str):
         assert self.expert_bridge is not None
@@ -639,7 +777,7 @@ class AliceCliSession:
         except (asyncio.CancelledError, KeyboardInterrupt):
             print(f"\n{TEXT_MUTED}[Прервано]{RESET}\n")
         except Exception as e:
-            print(f"\n\033[31m[Ошибка Expert]: {e}{RESET}")
+            print(f"\n\033[31m[Ошибка Expert]: {type(e).__name__}: {e}{RESET}")
 
     async def _execute_turn_bridge(self, user_text: str, is_suggest: bool = False):
         assert self.bridge is not None
@@ -679,7 +817,7 @@ class AliceCliSession:
         except (asyncio.CancelledError, KeyboardInterrupt):
             print(f"\n{TEXT_MUTED}[Прервано]{RESET}\n")
         except Exception as e:
-            print(f"\n\033[31m[Ошибка]: {e}{RESET}")
+            print(f"\n\033[31m[Ошибка]: {type(e).__name__}: {e}{RESET}")
 
     # ---------- main loop ----------
     async def run_loop(self):
@@ -709,6 +847,9 @@ class AliceCliSession:
             cmd = parts[0]
             arg = parts[1].strip() if len(parts) > 1 else ""
 
+            if cmd in ("get-agents", "get_agents"):
+                await self._cmd_get_agents()
+                continue
             if cmd == "new":
                 await self._cmd_new()
                 continue
@@ -774,13 +915,38 @@ def _load_alice_config(path: Optional[str]):
         sys.exit(1)
 
 
-async def _load_tools_or_none(config_path: str, config=None):
+async def _resolve_tools(args: argparse.Namespace,
+                         config: Optional[Any] = None) -> Any:
+    """Загрузить инструменты с учётом `--no-tools` и `--tools-config`.
+
+    Вынесено из `async_main`, чтобы флаг проверялся тестом на реальном
+    ветвлении, а не повторялся в тесте копией условия.
+
+    Returns:
+        Пара ``(LocalToolRegistry | None, raw_cfg)``.
+    """
+    if getattr(args, "no_tools", False):
+        return None, {}
+    config_path: str = getattr(args, "tools_config", None) or DEFAULT_CONFIG
+    return await _load_tools_or_none(config_path, config=config)
+
+
+async def _load_tools_or_none(
+    config_path: str,
+    config: Optional["ConfigModel"] = None,
+) -> Tuple[Optional[Any], Dict[str, Any]]:
+    """Загрузить инструменты; при любой проблеме — ``(None, {})``.
+
+    Ошибка не подавляется молча: пользователь видит причину, а вызывающий код
+    продолжает работу без инструментов (fail-closed: без инструментов сессия
+    остаётся работоспособной, но не получает доступ к shell/файлам).
+    """
     if not os.path.exists(config_path):
         return None, {}
     try:
         with open(config_path, encoding="utf-8") as f:
             raw = json.load(f)
-    except Exception as e:
+    except (OSError, json.JSONDecodeError) as e:
         print(f"\033[31m[Ошибка чтения {config_path}]: {e}{RESET}")
         return None, {}
     print(f"{TEXT_MUTED}Загрузка инструментов: {config_path}...{RESET}")
@@ -793,7 +959,7 @@ async def _load_tools_or_none(config_path: str, config=None):
             print(f"{TEXT_MUTED}[warn] Конфиг пуст{RESET}")
             tools = None
         return tools, raw
-    except Exception as e:
+    except (OSError, ValueError, RuntimeError) as e:
         print(f"\033[31m[Ошибка загрузки инструментов]: {e}{RESET}")
         return None, raw
 
@@ -810,10 +976,17 @@ def _build_bridge(manager, tools, agent_id, session, show_thinking):
     )
 
 
-def _build_meeseeks(manager, tools, raw_cfg, session, show_thinking):
+def _build_meeseeks(manager, tools, raw_cfg, session, show_thinking, config=None):
     if not tools:
         return None
-    mk = (raw_cfg or {}).get("meeseeks") or {}
+    # TOML — основной формат: [meeseeks] из ConfigModel должен главенствовать
+    # над legacy-JSON, иначе `enabled = false` в TOML молча не действовал.
+    # То же правило «TOML поверх JSON», что и для [shell]/[files] —
+    # единая реализация в config.model (§0.1 DRY).
+    from config.model import merge_toml_over_legacy
+
+    mk = merge_toml_over_legacy((raw_cfg or {}).get("meeseeks") or {},
+                                config, "meeseeks")
     if not mk.get("enabled", True):
         return None
     try:
@@ -839,7 +1012,7 @@ def _build_meeseeks(manager, tools, raw_cfg, session, show_thinking):
         tools.register(MeeseeksBatchTool(pool))
         return pool
     except Exception as e:
-        print(f"\033[31m[Ошибка Meeseeks]: {e}{RESET}")
+        print(f"\033[31m[Ошибка Meeseeks]: {type(e).__name__}: {e}{RESET}")
         return None
 
 
@@ -857,12 +1030,17 @@ def _build_expert_bridge(manager, tools, session, show_thinking):
             allow_without_approval=session.yolo,
         )
     except Exception as e:
-        print(f"\033[31m[Ошибка ExpertBridge]: {e}{RESET}")
+        print(f"\033[31m[Ошибка ExpertBridge]: {type(e).__name__}: {e}{RESET}")
         return None
 
 
 # ---------- main ----------
-async def async_main():
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Единственное объявление CLI-флагов (используется и в тестах).
+
+    Вынесено из `async_main`, чтобы контракт флагов проверялся без запуска
+    bootstrap (сеть/авторизация/менеджер).
+    """
     parser = argparse.ArgumentParser(description="Yandex Alice AI CLI")
     parser.add_argument("--auth", help="Токен (y0_...) или путь к файлу")
     parser.add_argument("--token", help="OAuth токен")
@@ -879,6 +1057,11 @@ async def async_main():
     parser.add_argument("--no-tools", action="store_true")
     parser.add_argument("--no-meeseeks", action="store_true")
     parser.add_argument("--dialog-id", default=None)
+    return parser
+
+
+async def async_main():
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     # --verbose включает INFO-логи из tools.transport/manager.
@@ -926,7 +1109,7 @@ async def async_main():
     try:
         await manager.initialize(initial_dialog_id=args.dialog_id)
     except Exception as e:
-        print(f"\n\033[31m[Ошибка подключения]: {e}{RESET}")
+        print(f"\n\033[31m[Ошибка подключения]: {type(e).__name__}: {e}{RESET}")
         sys.exit(1)
 
     # --agent разрешается через общий реестр (§6): явная ошибка вместо подмены.
@@ -946,14 +1129,11 @@ async def async_main():
         )
         sys.exit(1)
 
-    tools, raw_cfg = None, {}
-    if not args.no_tools:
-        config_path = args.tools_config or DEFAULT_CONFIG
-        tools, raw_cfg = await _load_tools_or_none(config_path, config=alice_config)
+    tools, raw_cfg = await _resolve_tools(args, alice_config)
 
     session = AliceCliSession(
         manager=manager, default_agent=args.agent, ephemeral=args.ephemeral,
-        yolo=args.yolo, show_thinking=args.thinking,
+        yolo=args.yolo, show_thinking=args.thinking, config=alice_config,
     )
     if args.dialog_id:
         session.dialog_id = args.dialog_id
@@ -963,7 +1143,9 @@ async def async_main():
         session.tools = tools
         session.bridge = _build_bridge(manager, tools, args.agent, session, args.thinking)
         if not args.no_meeseeks:
-            session.meeseeks_pool = _build_meeseeks(manager, tools, raw_cfg, session, args.thinking)
+            session.meeseeks_pool = _build_meeseeks(
+                manager, tools, raw_cfg, session, args.thinking, config=alice_config,
+            )
         session.expert_bridge = _build_expert_bridge(manager, tools, session, args.thinking)
 
     try:

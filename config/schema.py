@@ -44,16 +44,24 @@ _MCP_KEYS = ("mcpServers", "mcp_servers")
 # Допустимые поля [agents.<id>].
 AGENT_OVERRIDE_FIELDS: Tuple[str, ...] = (
     "aliases",
+    "name",
     "preset",
     "mode",
     "timeout",
     "description",
+    "enabled",
 )
 # Ключи, списки которых объединяются с дедупликацией (doc §3).
 UNION_LIST_KEYS = frozenset({"include", "aliases"})
 
+# Зарезервированные под-таблицы `[agents]`. Они НЕ являются id агентов:
+# `[agents.mapping]` — пользовательские соответствия alias -> id (§3.2),
+# `[agents.overrides.<id>]` — переопределения имени/aliases (§2.1).
+AGENTS_MAPPING_KEY = "mapping"
+AGENTS_OVERRIDES_KEY = "overrides"
+
 # Минимальный набор значений, для которых осмысленно требовать строку.
-_STRING_FIELDS = ("preset", "mode", "description")
+_STRING_FIELDS = ("name", "preset", "mode", "description")
 
 _TOP_LEVEL_ALIASES = {
     "mcp_servers": "mcpServers",
@@ -205,16 +213,31 @@ def validate_config(raw: Optional[Mapping[str, Any]],
 
     _reject_unknown_top_level(raw, prov)
 
-    agents_raw = _as_table(raw.get("agents", {}), "agents", prov)
+    agents_table = _as_table(raw.get("agents", {}), "agents", prov)
+    agents_raw, overrides_raw, mapping_raw = _split_agents_table(agents_table, prov)
     default_agent = _validate_default_agent(raw.get("default_agent", _MISSING), prov)
     shell = _as_table(raw.get("shell", {}), "shell", prov)
     files = _as_table(raw.get("files", {}), "files", prov)
     meeseeks = _as_table(raw.get("meeseeks", {}), "meeseeks", prov)
     mcp_servers = _validate_mcp_servers(raw, prov)
     agents = _validate_agents(agents_raw, prov)
+    # `[agents.overrides.<id>]` — то же, что `[agents.<id>]`, но не конфликтует
+    # с id, совпадающими с зарезервированными именами.
+    for extra_id, extra_body in _validate_agents(overrides_raw, prov).items():
+        existing = agents.get(extra_id)
+        if existing is not None and not existing.is_empty():
+            raise ConfigValidationError(
+                f"агент '{extra_id}' объявлен и в [agents], и в [agents.overrides]; "
+                "оставьте одно объявление",
+                prov.get(f"agents.overrides.{normalize_key(extra_id)}"),
+                key=f"agents.overrides.{normalize_key(extra_id)}",
+            )
+        agents[extra_id] = extra_body
+    agent_mapping = _validate_agent_mapping(mapping_raw, prov)
 
     return ConfigModel(
         agents=agents,
+        agent_mapping=agent_mapping,
         default_agent=default_agent,
         shell=_deep_copy(shell),
         files=_deep_copy(files),
@@ -306,6 +329,74 @@ def _validate_mcp_servers(raw: Mapping[str, Any],
     return merged
 
 
+def _split_agents_table(
+    agents_table: Mapping[str, Any], prov: Mapping[str, Path]
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    """Разделить `[agents]` на обычных агентов, overrides и mapping.
+
+    `[agents.mapping]` и `[agents.overrides]` — зарезервированные под-таблицы,
+    а не id агентов. Без этого разделения пользовательский alias `mapping`
+    молча стал бы агентом с именем "mapping".
+    """
+    plain: Dict[str, Any] = {}
+    overrides: Dict[str, Any] = {}
+    mapping: Dict[str, Any] = {}
+    for raw_key, value in agents_table.items():
+        key = normalize_key(str(raw_key))
+        if key == AGENTS_MAPPING_KEY:
+            if not isinstance(value, Mapping):
+                raise ConfigValidationError(
+                    f"[agents.mapping] должен быть таблицей, получено: {_describe(value)}",
+                    prov.get("agents.mapping"), key="agents.mapping",
+                )
+            mapping = dict(value)
+            continue
+        if key == AGENTS_OVERRIDES_KEY:
+            if not isinstance(value, Mapping):
+                raise ConfigValidationError(
+                    f"[agents.overrides] должен быть таблицей, получено: {_describe(value)}",
+                    prov.get("agents.overrides"), key="agents.overrides",
+                )
+            overrides = dict(value)
+            continue
+        plain[str(raw_key)] = value
+    return plain, overrides, mapping
+
+
+def _validate_agent_mapping(
+    mapping_raw: Mapping[str, Any], prov: Mapping[str, Path]
+) -> Dict[str, str]:
+    """Проверить `[agents.mapping]`: alias -> реальный Alice id.
+
+    Пользовательский alias не может быть пустым, а значение обязано быть
+    непустой строкой. Дубликаты по регистру — fail fast: иначе один из
+    aliases молча перестал бы работать.
+    """
+    result: Dict[str, str] = {}
+    seen: Dict[str, str] = {}
+    for raw_alias, raw_target in mapping_raw.items():
+        alias = str(raw_alias).strip()
+        dotted = f"agents.mapping.{normalize_key(alias)}"
+        if not alias:
+            raise ConfigValidationError(
+                "пустой alias в [agents.mapping]", prov.get(dotted), key=dotted,
+            )
+        if not isinstance(raw_target, str) or not raw_target.strip():
+            raise ConfigValidationError(
+                f"ожидался непустой id агента (строка), получено: {_describe(raw_target)}",
+                prov.get(dotted), key=dotted,
+            )
+        lowered = alias.lower()
+        if lowered in seen:
+            raise ConfigValidationError(
+                f"alias '{alias}' объявлен дважды (также как '{seen[lowered]}')",
+                prov.get(dotted), key=dotted,
+            )
+        seen[lowered] = alias
+        result[alias] = raw_target.strip()
+    return result
+
+
 def _validate_agents(agents_raw: Mapping[str, Any],
                      prov: Mapping[str, Path]) -> Dict[str, AgentOverride]:
     agents: Dict[str, AgentOverride] = {}
@@ -363,12 +454,21 @@ def _build_agent_override(agent_id: str, body: Mapping[str, Any],
                 prov.get(f"{dotted}.timeout"), key=f"{dotted}.timeout",
             )
 
+    enabled = fields.get("enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        raise ConfigValidationError(
+            f"ожидалось true/false, получено: {_describe(enabled)}",
+            prov.get(f"{dotted}.enabled"), key=f"{dotted}.enabled",
+        )
+
     return AgentOverride(
         aliases=aliases,
+        name=fields.get("name"),
         preset=fields.get("preset"),
         mode=fields.get("mode"),
         timeout=timeout,
         description=fields.get("description"),
+        enabled=enabled,
     )
 
 

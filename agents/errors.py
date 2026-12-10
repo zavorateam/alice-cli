@@ -13,6 +13,7 @@ __all__ = [
     "AgentNotFoundError",
     "AgentAmbiguousError",
     "AgentAliasConflictError",
+    "AgentConfigError",
     "AgentDiscoveryError",
 ]
 
@@ -60,6 +61,19 @@ class AgentAliasConflictError(AgentError):
             f"Конфликт alias '{key}': уже занят агентом '{existing_id}', "
             f"а агент '{incoming_id}' пытается его занять"
         )
+
+
+class AgentConfigError(AgentError):
+    """Секция конфигурации агентов имеет неверную форму.
+
+    Отдельно от `AgentAliasConflictError`: это не конфликт двух агентов, а
+    невалидные данные на входе. Раньше такая ошибка бросалась как «конфликт»,
+    и сообщение утверждало, что ключ «уже занят агентом», что было ложью.
+    """
+
+    def __init__(self, message: str, key: Optional[str] = None):
+        self.key = key
+        super().__init__(f"{message}" + (f" (ключ: '{key}')" if key else ""))
 
 
 class AgentDiscoveryError(AgentError):

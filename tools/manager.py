@@ -158,6 +158,12 @@ class AliceAgentManager:
             logger.error(f"refresh_discovered_apps: discovery упал: {e}")
             raise
         count = registry.apply_discovery(apps, overrides)
+        # Явные пользовательские соответствия (§3.3 п.1) применяются ПОСЛЕ
+        # discovery: если mapping невалиден, реестр уже обновлён, но
+        # пользователь получает понятную ошибку, а не «половину» состояния
+        # (mapping применён, приложения Яндекса — нет).
+        if self.config is not None:
+            registry.set_mapping(self.config.agent_mapping)
         logger.info(f"refresh_discovered_apps: {count} приложений в реестре")
         return count
 

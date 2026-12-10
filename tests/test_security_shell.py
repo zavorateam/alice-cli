@@ -126,3 +126,32 @@ def test_mcp_stdio_client_does_not_inherit_secret_env(monkeypatch):
     assert "ALICE_API_KEY" not in client.env
     assert "YANDEX_TOKEN" not in client.env
     assert client.env["EXPLICIT"] == "1"
+
+
+def test_sanitize_shell_env_drops_pass_auth_session():
+    """`*_PASS`, `*_AUTH`, `*_SESSION*` — такие же секреты, как `*_TOKEN`.
+
+    Раньше список маркеров их пропускал, и `DB_PASS`/`MY_AUTH`/`SESSION_ID`
+    уходили в дочерний процесс.
+    """
+    from local_tools import sanitize_shell_env
+
+    env = {
+        "PATH": "/usr/bin",
+        "HOME": "/home/user",
+        "LANG": "C.UTF-8",
+        "DB_PASS": "secret",
+        "MYSQL_PASSWD": "secret",
+        "MY_AUTH": "secret",
+        "AUTH_HEADER": "secret",
+        "SESSION_ID": "secret",
+        "SESSION_TOKEN": "secret",
+        "BEARER": "secret",
+        "JWT_KEY": "secret",
+    }
+    cleaned = sanitize_shell_env(env)
+
+    assert "PATH" in cleaned and "HOME" in cleaned and "LANG" in cleaned
+    for leaked in ("DB_PASS", "MYSQL_PASSWD", "MY_AUTH", "AUTH_HEADER",
+                   "SESSION_ID", "SESSION_TOKEN", "BEARER", "JWT_KEY"):
+        assert leaked not in cleaned, f"{leaked} утёк в дочерний процесс"

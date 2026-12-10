@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -25,7 +26,7 @@ logger = logging.getLogger("agents.discovery")
 
 __all__ = ["AgentDiscovery", "AgentFactory"]
 
-AgentFactory = Callable[..., AliceAgent]
+AgentFactory = Callable[[Dict[str, Any]], AliceAgent]
 
 DEFAULT_APP_PRESET = "dialogovo_alice_apps_sticky"
 DEFAULT_APP_MODE = "External"
@@ -36,8 +37,8 @@ def _default_agent_factory(app: Dict[str, Any]) -> AliceAgent:
     """Ленивый импорт GenericAppAgent — разрывает цикл agents ↔ tools.manager."""
     from tools.manager import GenericAppAgent  # local import by design
 
-    app_id = app.get("app_id")
-    name = app.get("name") or "Приложение"
+    app_id = str(app.get("app_id") or "")
+    name = str(app.get("name") or "Приложение")
     return GenericAppAgent(
         app_id=app_id,
         name=name,
@@ -54,17 +55,15 @@ class AgentDiscovery:
         self._agent_factory = agent_factory
 
     def _make_agent(self, app: Dict[str, Any]) -> AliceAgent:
+        """Построить агента через переданную фабрику.
+
+        Контракт фабрики — один позиционный аргумент ``app`` (dict). Прежний
+        ``except TypeError``-fallback был небезопасен: TypeError из недр самой
+        фабрики (например, из конструктора агента) молча перезапускал её с
+        другим набором аргументов и маскировал настоящую ошибку (§0.5).
+        """
         factory = self._agent_factory or _default_agent_factory
-        try:
-            return factory(app)
-        except TypeError:
-            # Фабрика, принимающая keyword-аргументы вместо dict
-            return factory(
-                app_id=app.get("app_id"),
-                name=app.get("name") or "Приложение",
-                aliases=[(app.get("name") or "").lower()] if app.get("name") else [],
-                description=app.get("description", ""),
-            )
+        return factory(app)
 
     async def discover(self) -> List[AliceAgent]:
         """Возвращает нормализованные агенты приложений.
@@ -75,15 +74,37 @@ class AgentDiscovery:
         """
         try:
             result: Tuple[int, Sequence[Dict[str, Any]], str] = await self.rpc.get_alice_apps()
-        except Exception as e:  # сеть/таймаут/неожиданный формат
+        except (OSError, asyncio.TimeoutError, ValueError, TypeError, RuntimeError) as e:
+            # Сеть/таймаут/неожиданный формат. Ловим конкретные классы, чтобы
+            # не проглатывать ошибки программирования (AttributeError и т.п.).
             raise AgentDiscoveryError(
                 f"get_alice_apps упал: {e!r}", status=None, details=repr(e)
             ) from e
 
+        # Распаковка — тоже валидация внешних данных: None, 2-tuple или dict
+        # давали бы TypeError/ValueError мимо AgentDiscoveryError, и ошибка
+        # вылетала бы из get-agents трейсбеком вместо понятного сообщения.
+        if not isinstance(result, (tuple, list)) or len(result) != 3:
+            raise AgentDiscoveryError(
+                "get_alice_apps вернул неожиданную структуру: ожидался кортеж "
+                f"(status, apps, details), получено {type(result).__name__}"
+                f" длиной {len(result) if isinstance(result, (tuple, list)) else 'n/a'}",
+                status=None, details="",
+            )
         status, apps, details = result
         if status != 200:
             raise AgentDiscoveryError(
                 "get_alice_apps вернул не-200", status=status, details=details
+            )
+        # Внешние данные недоверенны (Python Hardened §6): строка/словарь вместо
+        # списка итерировались бы молча и дали «успешный» пустой результат.
+        if apps is None:
+            apps = []
+        if isinstance(apps, (str, bytes)) or not isinstance(apps, (list, tuple)):
+            raise AgentDiscoveryError(
+                "get_alice_apps вернул неожиданную структуру: ожидался список "
+                f"приложений, получено {type(apps).__name__}",
+                status=status, details=str(details)[:250],
             )
 
         agents: List[AliceAgent] = []
@@ -94,9 +115,15 @@ class AgentDiscovery:
                 continue
             try:
                 agents.append(self._make_agent(app))
-            except Exception as e:
+            except (KeyError, TypeError, ValueError, AttributeError) as e:
+                # Одно кривое приложение не должно ронять весь discovery, но
+                # ошибка не подавляется молча: она логируется с типом и id,
+                # а счётчик пропущенных попадает в итоговый лог (§4).
+                # `MemoryError`/`RecursionError` сюда не попадают намеренно —
+                # они означают проблему процесса, а не данных приложения.
                 logger.error(
-                    f"discovery: фабрика агента упала для app_id={app.get('app_id')!r}: {e!r}"
+                    f"discovery: фабрика агента упала для app_id={app.get('app_id')!r}: "
+                    f"{type(e).__name__}: {e}"
                 )
                 skipped += 1
 

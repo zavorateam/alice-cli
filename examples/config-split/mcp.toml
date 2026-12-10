@@ -1,0 +1,13 @@
+# MCP stdio-серверы.
+#
+# Секреты в command/args не храните: передавайте через env-переменные или
+# файлы с ограничительными правами (см. env ниже).
+
+[mcp_servers.fetch]
+command = "uvx"
+args = ["mcp-server-fetch"]
+
+# [mcp_servers.github]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-github"]
+# env = { GITHUB_TOKEN_FILE = "/run/secrets/github_token" }
