@@ -524,6 +524,69 @@ class AgentRegistry:
         """
         return self._is_enabled_for(agent, self._overrides.get(agent.id.lower()))
 
+    def _check_override_conflicts(
+        self,
+        plan: Mapping[str, Tuple[AliceAgent, "AgentOverride"]],
+    ) -> None:
+        """Единственная проверка конфликтов при наложении overrides (§0.5).
+
+        Проверяет два класса конфликтов В ОДНОМ проходе:
+
+        1. Два агента претендуют на один ключ после применения overrides.
+           Ключ, который явный `[agents.mapping]` отдаёт ДРУГОМУ агенту, из
+           прогноза исключается: агент его и не получит — вытеснение делает
+           `_build_alias_map` по приоритету 1 (§3.3), и это законно.
+        2. Override ДОБАВЛЯЕТ ключ, который mapping отдаёт другому агенту.
+           Здесь наоборот — это ошибка: пользователь увидел бы alias в
+           `get-agents`, а `resolve()` вёл бы на чужого агента. Наследованные
+           (не добавленные override'ом) ключи, вытесненные mapping'ом, законны.
+
+        Раньше это были два независимых расчёта (`projected` + `_expected_owner`
+        и отдельный цикл по `plan`), из-за чего порядок проверок определял,
+        какая ошибка выйдет при нескольких конфликтах сразу. Теперь порядок
+        задан явно: сначала класс 2 (адресная проверка «override добавил
+        ключ»), затем класс 1 — так диагностика указывает на настоящую причину,
+        а не на следствие.
+
+        Args:
+            plan: id агента -> (агент, применяемый override).
+
+        Raises:
+            AgentAliasConflictError: при любом из двух классов конфликта.
+        """
+        # Класс 2: override добавил ключ, принадлежащий mapping'у другого агента.
+        for agent, override in plan.values():
+            own_before = set(self._keys_of(agent))
+            for key in self._effective_keys(agent, override):
+                if key in own_before:
+                    continue
+                mapped_id = self._explicit_mapping.get(key)
+                if mapped_id is None:
+                    continue
+                mapped_agent = self._agents.get(mapped_id) or next(
+                    (a for aid, a in self._agents.items()
+                     if aid.lower() == mapped_id.lower()),
+                    None,
+                )
+                if mapped_agent is not None and mapped_agent.id != agent.id:
+                    raise AgentAliasConflictError(key, mapped_agent.id, agent.id)
+
+        # Класс 1: два агента за один ключ. Владелец считается тем же
+        # `_expected_owner`, что и раньше, — единая точка правды о том, чей
+        # ключ ожидается.
+        projected: Dict[str, str] = {}
+        for agent in self._agents.values():
+            pair = plan.get(agent.id)
+            keys = self._effective_keys(agent, pair[1] if pair else None)
+            for key in keys:
+                owner_id = self._expected_owner(key, agent, keys)
+                if owner_id is not None and owner_id != agent.id:
+                    continue
+                owner = projected.get(key)
+                if owner is not None and owner != agent.id:
+                    raise AgentAliasConflictError(key, owner, agent.id)
+                projected[key] = agent.id
+
     def _restore_baseline(self, agent: AliceAgent,
                           baseline_map: Optional[Dict[str, Tuple[List[str], Dict[str, Any]]]] = None) -> None:
         """Снимает ранее применённые overrides, возвращая "сырое" состояние."""
@@ -564,55 +627,13 @@ class AgentRegistry:
             plan[agent.id] = (agent, matched)
 
 
-        # Прогноз alias-карты: ключи агентов после применения overrides,
-        # посчитанные тем же `_effective_keys`, что и `_build_alias_map`.
-        # Ключ, которым владеет явный mapping (он отдан mapping'ом другому
-        # агенту), в прогноз не входит: агент его и не получает (см.
-        # `_build_alias_map`), а внутри карты вытеснение разрешает
-        # `_build_alias_map` — приоритет 1.
-        #
-        # ПОЧЕМУ не заменено на `_build_alias_map(candidate, ...)`: проверено
-        # попыткой такой замены — она ловит «два агента за один ключ», но
-        # теряет класс «override ДОБАВЛЯЕТ ключ, отданный mapping'ом другому»
-        # (карта его молча вытесняет по приоритету 1, а пользователь видел бы
-        # alias в get-agents и попадал на чужого агента). Поэтому прогноз
-        # остаётся: он считает ОЖИДАЕМОГО владельца ключа, а не фактического.
-        # Общая часть — `_effective_keys` — единая для обоих механизмов.
-        projected: Dict[str, str] = {}
-        for agent in self._agents.values():
-            pair = plan.get(agent.id)
-            keys = self._effective_keys(agent, pair[1] if pair else None)
-            for key in keys:
-                owner_id = self._expected_owner(key, agent, keys)
-                if owner_id is not None and owner_id != agent.id:
-                    continue
-                owner = projected.get(key)
-                if owner is not None and owner != agent.id:
-                    raise AgentAliasConflictError(key, owner, agent.id)
-                projected[key] = agent.id
-
-        # Второй класс конфликтов — против явного mapping'а (приоритет 1).
-        # mapping выигрывает у имени/alias, но молчаливой подмены не бывает:
-        # если override ДОБАВЛЯЕТ ключ, который mapping отдаёт другому агенту,
-        # пользователь увидел бы alias в `get-agents`, а resolve() вёл бы на
-        # чужого агента (§0.5) — это ошибка, а не тихая перезапись.
-        # Наследованные (не добавленные override'ом) ключи, вытесненные
-        # mapping'ом, законны: это и есть приоритет 1, и вытеснение уже
-        # отражено в карте — `_build_alias_map`.
-        for agent, override in plan.values():
-            own_before = set(self._keys_of(agent))
-            for key in self._effective_keys(agent, override):
-                if key in own_before:
-                    continue
-                mapped_id = self._explicit_mapping.get(key)
-                if mapped_id is None:
-                    continue
-                mapped_agent = self._agents.get(mapped_id) or next(
-                    (a for aid, a in self._agents.items() if aid.lower() == mapped_id.lower()),
-                    None,
-                )
-                if mapped_agent is not None and mapped_agent.id != agent.id:
-                    raise AgentAliasConflictError(key, mapped_agent.id, agent.id)
+        # Конфликты проверяются ОДНИМ проходом через единый помощник
+        # `_check_override_conflicts` (§0.1 DRY): раньше здесь было два
+        # независимых расчёта — `projected`/`_expected_owner` для «два агента
+        # за один ключ» и отдельный цикл для «override добавляет ключ
+        # mapping'а другому». Два источника правды о приоритете могли
+        # разойтись, а порядок проверок определял, какая ошибка выйдет.
+        self._check_override_conflicts(plan)
 
         # Снимаем baseline у ВСЕХ агентов, а не только у попавших в plan:
         # override, которого больше нет в конфигурации, обязан исчезнуть.
@@ -855,7 +876,7 @@ class AgentRegistry:
                 f"всего {len(new_agents)}"
             )
             return len(new_discovered_ids)
-        except Exception:
+        except Exception as exc:
             # Откат: реестр остаётся в состоянии до вызова
             self._agents = saved_agents
             self._alias_map = saved_aliases
@@ -864,6 +885,11 @@ class AgentRegistry:
             self._baseline = saved_baseline
             self._builtin_ids = saved_builtin
             logger.error("apply_discovery упал — состояние реестра откатано", exc_info=True)
+            # Голый `raise` — единственно верная форма для перевыброса внутри
+            # `except`: причина остаётся в `__context__` автоматически, а
+            # `raise exc from exc.__cause__` — тавтология (при `__cause__=None`
+            # она ещё и обнулила бы `__suppress_context__`). Исключение здесь
+            # не ПРЕОБРАЗУЕТСЯ в доменное, поэтому `from` не нужен вовсе.
             raise
 
     # ------------------------------------------------------------------ #

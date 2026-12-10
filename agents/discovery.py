@@ -85,27 +85,43 @@ class AgentDiscovery:
         # давали бы TypeError/ValueError мимо AgentDiscoveryError, и ошибка
         # вылетала бы из get-agents трейсбеком вместо понятного сообщения.
         if not isinstance(result, (tuple, list)) or len(result) != 3:
+            # Причина — ValueError о самой форме ответа: без него traceback
+            # обрывался на AgentDiscoveryError и не показывал, что именно
+            # пришло вместо кортежа (§4).
+            shape_error = ValueError(
+                f"ожидался кортеж (status, apps, details), получено "
+                f"{type(result).__name__}"
+                f" длиной {len(result) if isinstance(result, (tuple, list)) else 'n/a'}"
+            )
             raise AgentDiscoveryError(
                 "get_alice_apps вернул неожиданную структуру: ожидался кортеж "
                 f"(status, apps, details), получено {type(result).__name__}"
                 f" длиной {len(result) if isinstance(result, (tuple, list)) else 'n/a'}",
                 status=None, details="",
-            )
+            ) from shape_error
         status, apps, details = result
         if status != 200:
+            # Статус и детали уже есть в самом AgentDiscoveryError, но причина
+            # как объект терялась: создаём её явно и прицепляем через `from`,
+            # чтобы у ошибки был __cause__ (§4).
+            status_error = RuntimeError(f"get_alice_apps вернул статус {status}: {details}")
             raise AgentDiscoveryError(
                 "get_alice_apps вернул не-200", status=status, details=details
-            )
+            ) from status_error
         # Внешние данные недоверенны (Python Hardened §6): строка/словарь вместо
         # списка итерировались бы молча и дали «успешный» пустой результат.
         if apps is None:
             apps = []
         if isinstance(apps, (str, bytes)) or not isinstance(apps, (list, tuple)):
+            # Аналогично: причина — неверный тип списка приложений.
+            apps_error = TypeError(
+                f"ожидался список приложений, получено {type(apps).__name__}"
+            )
             raise AgentDiscoveryError(
                 "get_alice_apps вернул неожиданную структуру: ожидался список "
                 f"приложений, получено {type(apps).__name__}",
                 status=status, details=str(details)[:250],
-            )
+            ) from apps_error
 
         agents: List[AliceAgent] = []
         skipped = 0

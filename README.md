@@ -658,7 +658,7 @@ pip install -r requirements-dev.txt
 git diff --check
 ```
 
-Актуальный прогон: **823 passed** (Python 3.10/3.12/3.14).
+Актуальный прогон: **829 passed** (Python 3.10/3.12/3.14).
 
 ## Безопасность
 
