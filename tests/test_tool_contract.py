@@ -159,7 +159,7 @@ def test_bare_json_with_invalid_dollar_escape_is_repaired():
 
 
 def test_double_backslash_before_paren_and_dollar_are_parsed():
-    """Реальный ответ Expert: shell-команда с \\( и \\) и awk '\$5'.
+    r"""Реальный ответ Expert: shell-команда с \\( и \\) и awk '\$5'.
 
     Один невалидный escape (\\$) не должен ломать разбор всей команды, а
     валидная пара \\\\ перед скобкой должна сохраниться как один backslash.

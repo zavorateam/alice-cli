@@ -15,16 +15,36 @@ import time
 
 import pytest
 
-# Skip если openai SDK не установлен
-openai_sdk = pytest.importorskip("openai")
+from tests.live_support import free_port
+
+# openai SDK — отдельная опциональная зависимость (requirements-dev.txt).
+# Отсутствие/поломка SDK = честный skip с причиной, а не «тихий pass» и не
+# загадочный collection error. Импортируем сами (не importorskip), чтобы
+# отличать «не установлен» от реальной ошибки внутри SDK.
+SDK_SKIP_REASON = (
+    "openai SDK unavailable (pip install -r requirements-dev.txt); "
+    "реальный клиентский контракт gateway не проверен — это SKIP, а не pass"
+)
+try:
+    import openai as openai_sdk
+except ImportError as _sdk_err:  # ModuleNotFoundError либо битая установка
+    _sdk_error_detail = f"{type(_sdk_err).__name__}: {_sdk_err}"
+    openai_sdk = None
+else:
+    _sdk_error_detail = None
+
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.integration,
+    pytest.mark.skipif(openai_sdk is None,
+                       reason=SDK_SKIP_REASON + (f" [{_sdk_error_detail}]" if _sdk_error_detail else "")),
+]
 
 
 # ---------------- infrastructure ----------------
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+# освободившийся порт для uvicorn — общий помощник из tests/live_support.py
+_free_port = free_port
 
 
 class _ScriptedSession:
@@ -73,9 +93,14 @@ class _SessionRegistry:
 
 @contextlib.contextmanager
 def running_gateway(texts, model_status="available"):
-    """Поднимает uvicorn в фоне, yield base_url."""
+    """Поднимает uvicorn в фоне, yield base_url.
+
+    Всё, кроме сессии: реальный create_curl_http_app (host-guard, /chat,
+    middleware) + ModelCatalog + attach_openai_routes. Сборка повторяет
+    alice_server.main_async.
+    """
     import uvicorn
-    from fastapi import FastAPI
+    from alice_server import create_curl_http_app
     from tools.gateway import ModelCatalog, attach_openai_routes
 
     session = _ScriptedSession(texts)
@@ -83,7 +108,7 @@ def running_gateway(texts, model_status="available"):
     catalog.set_status("alice-base", model_status)
     catalog.set_status("alice-pro", "degraded",
                        reason="Pro -> Base", effective_mode="Base")
-    app = FastAPI()
+    app = create_curl_http_app(None)
     attach_openai_routes(app, catalog, _SessionRegistry(session))
 
     port = _free_port()
@@ -144,6 +169,10 @@ def test_sdk_chat_completion_non_stream():
         assert resp.choices[0].finish_reason == "stop"
         assert resp.id.startswith("chatcmpl-")
         assert resp.model == "alice-base"
+        # Запрос реально дошёл до сессии как структурированный prompt.
+        assert len(session.prompts) == 1
+        assert "<user_query>" in session.prompts[0]
+        assert "hi" in session.prompts[0]
 
 
 def test_sdk_chat_completion_stream():
@@ -233,6 +262,10 @@ def test_sdk_tool_continuation():
         )
         assert second.choices[0].message.content == final_text
         assert second.choices[0].finish_reason == "stop"
+        # Оба turn'а прошли через одну сессию реального gateway: модель
+        # получила и вопрос, и tool result.
+        assert len(session.prompts) == 2
+        assert '{"temp": 5}' in session.prompts[1]
 
 
 def test_sdk_responses_create_non_stream():
@@ -247,6 +280,7 @@ def test_sdk_responses_create_non_stream():
         # output_text должен быть доступен (SDK conveniences)
         text = resp.output_text
         assert "Response API answer" in text
+        assert resp.model == "alice-base"
 
 
 def test_sdk_responses_stream():
@@ -292,13 +326,17 @@ def test_sdk_unknown_model_attempts_upstream():
         assert completion.choices[0].finish_reason in ("stop", "tool_calls")
 
 
-def test_sdk_error_400_invalid_json():
+def test_sdk_error_400_invalid_request():
     with running_gateway([]) as (url, _):
         client = _client(url)
         # SDK сериализует dict; чтобы передать сырой невалидный JSON — только
-        # через обход SDK. Проверяем 400 через невалидное сообщение.
-        with pytest.raises(openai_sdk.BadRequestError):
+        # через обход SDK. Проверяем 400 через невалидное сообщение (пустой
+        # список messages отвергается gateway до похода в upstream).
+        with pytest.raises(openai_sdk.BadRequestError) as exc_info:
             client.chat.completions.create(
                 model="alice-base",
                 messages=[],
             )
+        assert exc_info.value.status_code == 400
+        # И сообщение от нашего gateway, а не сгенерированное клиентом.
+        assert "model and messages are required" in str(exc_info.value)

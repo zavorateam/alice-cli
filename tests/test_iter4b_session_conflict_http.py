@@ -17,6 +17,9 @@ from fastapi import FastAPI
 
 from tools.gateway import ModelCatalog, attach_openai_routes
 
+# Реальный HTTP-слой (uvicorn + httpx), без сети и credentials → integration.
+pytestmark = pytest.mark.integration
+
 
 class _SlowSession:
     """Fake AliceAgentManager: все методы, которые ChatSession вызывает."""

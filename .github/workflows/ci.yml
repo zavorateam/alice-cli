@@ -1,5 +1,20 @@
 name: CI
 
+# Layered test strategy
+# ---------------------
+# Each layer is explicit and selected by pytest marker (declared in pytest.ini):
+#   unit        - unmarked tests: mocks/fakes only, no network, no subprocesses
+#   integration - @pytest.mark.integration: in-process HTTP/MCP vs fakes
+#   e2e         - @pytest.mark.e2e: real CLI / stdio MCP / gateway subprocesses
+#
+# The live layer (@pytest.mark.live, real Alice calls) is NOT run in CI:
+# it needs credentials that are not available to CI. It runs locally only:
+#     ALICE_LIVE=1 python -m pytest tests -q -m live
+# CI always excludes it via `-m "not live"`, so a skipped live test can never
+# be mistaken for a pass.
+#
+# No layer is decorative: each job passes an explicit -m filter.
+
 on:
   push:
     branches: [main]
@@ -11,9 +26,15 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+
 jobs:
+  # ---------------------------------------------------------------------------
+  # LAYER 1: unit - matrix py3.12 / py3.14, no network, no credentials.
+  # ---------------------------------------------------------------------------
   tests:
-    name: Tests (py${{ matrix.python-version }})
+    name: Unit (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -27,29 +48,52 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: python -m pip install -r requirements.txt -r requirements-dev.txt
-      - name: Run test suite
-        run: python -m pytest tests -q
+      - name: Unit tests
+        run: python -m pytest tests -q -m "not live and not integration and not e2e"
       - name: Whitespace check
         run: git diff --check && git diff --cached --check
 
-  smoke-e2e:
-    name: Smoke + E2E
+  # ---------------------------------------------------------------------------
+  # LAYER 2: integration + e2e (network-free).
+  # integration: @pytest.mark.integration; e2e: @pytest.mark.e2e (incl. smoke /
+  # stdio / gateway / openai-sdk tests once the authors mark them). Legacy smoke
+  # files are always pinned by name, so a not-yet-marked file still runs here
+  # and never in `tests` (the marker expression excludes e2e files anyway).
+  # ---------------------------------------------------------------------------
+  integration:
+    name: Integration + E2E (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.14']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install dependencies
         run: python -m pip install -r requirements.txt -r requirements-dev.txt
-      - name: Smoke suite
+      - name: Integration tests
+        run: python -m pytest tests -q -m "integration and not live"
+      - name: E2E tests
+        run: python -m pytest tests -q -m "e2e and not live"
+      - name: Smoke suite (legacy, unmarked)
         run: |
-          python -m pytest tests/test_cli_smoke.py tests/test_cli_verbose.py -q
-          python -m pytest tests/test_mcp_stdio_real.py -q
-      - name: E2E suite
-        run: python -m pytest tests/test_gateway_end_to_end.py tests/test_openai_sdk_integration.py -q
+          python -m pytest -q \
+            tests/test_cli_smoke.py \
+            tests/test_cli_verbose.py \
+            tests/test_mcp_stdio_real.py \
+            tests/test_gateway_end_to_end.py \
+            tests/test_openai_sdk_integration.py \
+            -m "not live"
 
+  # ---------------------------------------------------------------------------
+  # Lint + workflow validation + dependency audit.
+  # pip-audit runs WITHOUT continue-on-error: a vulnerable dependency fails
+  # the job, and a visible summary is always printed.
+  # ---------------------------------------------------------------------------
   lint:
     name: Lint + dependency audit
     runs-on: ubuntu-latest
@@ -59,25 +103,38 @@ jobs:
         with:
           python-version: '3.14'
           cache: pip
-      - name: Install ruff and pyyaml
-        run: python -m pip install ruff pyyaml
+      - name: Install ruff, pyyaml and pip-audit
+        run: python -m pip install ruff pyyaml pip-audit
       - name: Ruff (fatal checks)
         run: ruff check --select E9,F63,F7,F82 --no-cache .
       - name: Validate workflow YAML
         run: |
           python - <<'PY'
           import pathlib, sys, yaml
-          for p in pathlib.Path('.github/workflows').glob('*.y*ml'):
-              yaml.safe_load(p.read_text())
-          print('workflow yaml ok')
+          ok = True
+          for p in sorted(pathlib.Path('.github/workflows').glob('*.y*ml')):
+              try:
+                  yaml.safe_load(p.read_text())
+                  print(f'{p}: ok')
+              except Exception as e:
+                  ok = False
+                  print(f'{p}: INVALID: {e}', file=sys.stderr)
+          sys.exit(0 if ok else 1)
           PY
-      - name: pip-audit
-        continue-on-error: true
+      - name: pip-audit (required)
         run: |
-          python -m pip install pip-audit
           python -m pip install -r requirements.txt -r requirements-dev.txt -r requirements-optional.txt
-          pip-audit --strict -r requirements.txt -r requirements-dev.txt -r requirements-optional.txt
+          set +e
+          python -m pip_audit --strict -r requirements.txt -r requirements-dev.txt -r requirements-optional.txt > audit.txt 2>&1
+          rc=$?
+          set -e
+          cat audit.txt
+          echo "::notice title=pip-audit::exit code ${rc} (0 = no known vulnerabilities)"
+          exit "${rc}"
 
+  # ---------------------------------------------------------------------------
+  # Secret scanning (gitleaks) - unchanged.
+  # ---------------------------------------------------------------------------
   secrets:
     name: Secret scanning (gitleaks)
     runs-on: ubuntu-latest
@@ -89,6 +146,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  # ---------------------------------------------------------------------------
+  # CodeQL Python analysis - unchanged.
+  # ---------------------------------------------------------------------------
   codeql:
     name: CodeQL (python)
     runs-on: ubuntu-latest
