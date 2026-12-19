@@ -727,6 +727,24 @@ class AliceMcpServer:
         return did
 
     async def handle_tool_call(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Выполнить tools/call и вернуть MCP-результат.
+
+        Любое исключение внутри (сеть, сессия, парсинг) конвертируется в
+        ``{"isError": True, ...}`` с человекочитаемым текстом. Иначе ошибка
+        долетает до внешнего обработчика в run_stdio, который отдаёт
+        JSON-RPC error с ``id: null`` — клиент не сопоставляет его со своим
+        запросом и показывает голое ``[object Object]``.
+        """
+        try:
+            return await self._handle_tool_call_impl(tool_name, arguments)
+        except Exception as e:
+            logger.exception("tools/call %s failed", tool_name)
+            detail = str(e).strip() or type(e).__name__
+            return {"isError": True, "content": [
+                {"type": "text", "text": f"[Ошибка]: {type(e).__name__}: {detail}"},
+            ]}
+
+    async def _handle_tool_call_impl(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         mgr, err = await self._get_manager_for_call(arguments.get("auth"))
         if err or not mgr:
             return {"isError": True, "content": [{"type": "text", "text": f"[Ошибка]: {err}"}]}

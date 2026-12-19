@@ -136,3 +136,32 @@ def await_sync(coro):
     """Запуск корутина из sync-теста."""
     import asyncio
     return asyncio.run(coro)
+
+
+def test_tools_call_exception_is_caught_and_returned_as_iserror():
+    """Исключение внутри tools/call → isError с текстом, а не JSON-RPC id:null.
+
+    Раньше исключение долетало до внешнего обработчика run_stdio и клиент
+    получал response с id=null, который не сопоставлялся с запросом —
+    наружу вылезало голое "[object Object]".
+    """
+    mcp = _server()
+
+    class _Boom:
+        async def create_new_dialog(self, *a, **kw):
+            return "dialog-boom-1"
+
+        async def send_message(self, *a, **kw):
+            raise ConnectionError("connection reset by peer")
+            yield  # pragma: no cover
+
+    async def fake_get_manager(*a, **kw):
+        return _Boom(), None
+
+    mcp._get_manager_for_call = fake_get_manager
+    result = await_sync(mcp.handle_tool_call("alice_ask_pro", {"message": "hi"}))
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert "Ошибка" in text
+    assert "ConnectionError" in text
+    assert "connection reset" in text
