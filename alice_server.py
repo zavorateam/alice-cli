@@ -188,8 +188,67 @@ def _log_session_hint(creds: AliceCredentials):
         fingerprint,
         getattr(creds, "auth_type", "unknown"),
     )
+async def _build_gateway(manager: Optional[AliceAgentManager]):
+    """Собрать FastAPI-приложение gateway'я и связанные с ним ресурсы.
+
+    Возвращает (app, session_registry). Используется и в HTTP-режиме, и в
+    режиме ``--with-mcp``.
+    """
+    from tools.gateway import ModelCatalog, attach_openai_routes
+
+    async def _shared_factory():
+        return manager
+
+    app = create_curl_http_app(manager)
+    catalog = ModelCatalog(manager_provider=lambda: manager)
+    session_registry = SessionRegistry(manager_factory=_shared_factory)
+    if manager is not None:
+        try:
+            manager.ws.enable_api_mode()
+        except Exception as e:  # noqa: BLE001 - API-режим не критичен для старта
+            logger.warning("enable_api_mode failed: %r", e, exc_info=True)
+        try:
+            await catalog.warm_up()
+            logger.info("catalog.warm_up: base + pro проверены")
+        except Exception as e:  # noqa: BLE001 - каталог деградирует, сервер поднимаем
+            logger.warning("catalog.warm_up failed: %r", e, exc_info=True)
+    attach_openai_routes(app, catalog, session_registry)
+    return app, session_registry
+
+
+def _validate_http_host(host: str) -> str:
+    """Проверить, что bind на host безопасен. Возвращает нормализованный host.
+
+    Не-loopback host без ALICE_API_KEY запрещён (иначе gateway открыт наружу).
+    """
+    clean = (host or "127.0.0.1").strip()
+    _loopback = {"127.0.0.1", "::1", "localhost", "ip6-localhost"}
+    if clean not in _loopback and not (os.environ.get("ALICE_API_KEY") or "").strip():
+        logger.error(
+            f"Отказ: bind на {clean!r} без ALICE_API_KEY. "
+            f"Установите ALICE_API_KEY=<секрет> или используйте --host 127.0.0.1."
+        )
+        sys.exit(2)
+    return clean
+
+
+def _uvicorn_config(app, host: str, port: int):
+    """uvicorn.Config с едиными настройками для обоих HTTP-режимов."""
+    import uvicorn
+
+    return uvicorn.Config(app, host=host, port=port, log_level="warning")
+
+
+def _make_server(config):
+    """uvicorn.Server для готового конфига."""
+    import uvicorn
+
+    return uvicorn.Server(config)
+
+
 async def main_async(args):
     is_mcp = not args.http
+    with_mcp = bool(getattr(args, "with_mcp", False))
     allow_interactive = not is_mcp and sys.stdin.isatty()
 
     creds = load_credentials_with_cookies(
@@ -205,7 +264,10 @@ async def main_async(args):
         is_ok, msg = await verify_credentials(creds)
         if not is_ok:
             logger.error(f"[Healthcheck failed]: {msg}")
-            if not is_mcp:
+            # Только --http (чистый gateway) обязан падать: он не умеет
+            # работать без проверенных кредов. MCP-режим (в т.ч. --with-mcp)
+            # продолжает в динамическом режиме, как и раньше.
+            if not is_mcp and not with_mcp:
                 sys.exit(1)
         else:
             logger.info(f"✓ {msg}")
@@ -216,56 +278,121 @@ async def main_async(args):
             )
             await manager.initialize()
     else:
-        if is_mcp:
+        if is_mcp and not with_mcp:
             logger.info("MCP в динамическом режиме.")
         else:
             logger.error("Учетные данные не найдены.")
             sys.exit(1)
 
-    if args.http:
-        _host = (args.host or "127.0.0.1").strip()
-        _loopback = {"127.0.0.1", "::1", "localhost", "ip6-localhost"}
-        if _host not in _loopback and not (os.environ.get("ALICE_API_KEY") or "").strip():
-            logger.error(
-                f"Отказ: bind на {_host!r} без ALICE_API_KEY. "
-                f"Установите ALICE_API_KEY=<секрет> или используйте --host 127.0.0.1."
-            )
-            sys.exit(2)
-        import uvicorn
-        from tools.gateway import ModelCatalog, attach_openai_routes
-
-        async def _shared_factory():
-            return manager
-
-        app = create_curl_http_app(manager)
-        catalog = ModelCatalog(manager_provider=lambda: manager)
-        session_registry = SessionRegistry(manager_factory=_shared_factory)
-        if manager is not None:
-            try:
-                manager.ws.enable_api_mode()
-            except Exception:
-                pass
-            try:
-                await catalog.warm_up()
-                logger.info("catalog.warm_up: base + pro проверены")
-            except Exception as e:
-                logger.warning(f"catalog.warm_up: {e!r}")
-        attach_openai_routes(app, catalog, session_registry)
-        config = uvicorn.Config(app, host=args.host, port=args.port, log_level="warning")
-        server = uvicorn.Server(config)
+    # Режим: только HTTP gateway.
+    if args.http and not with_mcp:
+        _host = _validate_http_host(args.host)
+        app, session_registry = await _build_gateway(manager)
+        config = _uvicorn_config(app, _host, args.port)
+        server = _make_server(config)
         try:
             await server.serve()
         finally:
             await session_registry.close()
             if manager:
                 await manager.shutdown()
-    else:
+        return
+
+    # Режим: только MCP stdio.
+    if is_mcp and not with_mcp:
         mcp = AliceMcpServer(manager)
         try:
             await mcp.run_stdio()
         finally:
             if manager:
                 await manager.shutdown()
+        return
+
+    # ---- Совместный режим: MCP stdio + HTTP gateway в одном процессе. ----
+    # --http --with-mcp  -> и HTTP, и MCP
+    # --with-mcp         -> MCP + HTTP на 127.0.0.1:8000 (запуск из DSH)
+    _host = _validate_http_host(args.host)
+    app, session_registry = await _build_gateway(manager)
+    config = _uvicorn_config(app, _host, args.port)
+    server = _make_server(config)
+    mcp = AliceMcpServer(manager)
+
+    async def _serve_http() -> None:
+        # uvicorn при занятом порте делает sys.exit(STARTUP_FAILURE) внутри
+        # startup(). В фоновой задаче SystemExit — BaseException, который
+        # отменяет весь asyncio.run (и MCP умирает с невнятным CancelledError).
+        # Перехватываем здесь и превращаем в RuntimeError; _wait_http_ready
+        # поднимет его до запуска run_stdio.
+        try:
+            await server.serve()
+        except SystemExit as e:
+            raise RuntimeError(
+                f"HTTP gateway не поднялся на {_host}:{args.port} (bind занят?)"
+            ) from e
+
+    http_task = asyncio.create_task(_serve_http())
+    try:
+        await _wait_http_ready(server, http_task)
+        await mcp.run_stdio()
+    finally:
+        # MCP-поток закрылся (DSH остановился / stdin EOF) -> гасим gateway.
+        server.should_exit = True
+        await _stop_http_task(http_task)
+        try:
+            await session_registry.close()
+        finally:
+            if manager:
+                await manager.shutdown()
+
+
+async def _stop_http_task(http_task, timeout: float = 10.0) -> None:
+    """Погасить фоновую задачу uvicorn, не давая её исключению всплыть.
+
+    Задача могла упасть раньше (bind занят -> SystemExit) или ещё работать.
+    В любом случае cleanup обязан дойти до конца: закрытие реестра и
+    менеджера важнее проброса уже обработанной ошибки.
+    """
+    if http_task.done():
+        # Забираем исключение, чтобы не было "never retrieved".
+        try:
+            http_task.exception()
+        except BaseException:
+            pass
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(http_task), timeout=timeout)
+    except (TimeoutError, asyncio.CancelledError):
+        http_task.cancel()
+        try:
+            await http_task
+        except BaseException:
+            pass
+
+
+async def _wait_http_ready(server, http_task, timeout: float = 30.0) -> None:
+    """Дождаться старта uvicorn; при ошибке bind/старта — поднять ошибку.
+
+    uvicorn выставляет ``server.started = True`` после успешного bind. Если
+    задача ``http_task`` завершилась раньше (bind занят, исключение в
+    startup), достаём причину и падаем с понятным сообщением.
+    """
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not getattr(server, "started", False):
+        if http_task.done():
+            exc = None
+            if not http_task.cancelled():
+                try:
+                    exc = http_task.exception()
+                except SystemExit as se:  # uvicorn: bind занят -> sys.exit(3)
+                    exc = se
+            raise RuntimeError(
+                f"HTTP gateway не поднялся на {server.config.host}:{server.config.port}: {exc!r}"
+            ) from exc
+        if asyncio.get_running_loop().time() > deadline:
+            raise RuntimeError(
+                f"HTTP gateway не стартовал за {timeout} с на {server.config.host}:{server.config.port}"
+            )
+        await asyncio.sleep(0.05)
 
 
 def main():
@@ -274,6 +401,14 @@ def main():
     parser.add_argument("--token")
     parser.add_argument("--cookies")
     parser.add_argument("--http", action="store_true")
+    parser.add_argument(
+        "--with-mcp", action="store_true",
+        help=(
+            "Поднять MCP stdio вместе с HTTP gateway в одном процессе. "
+            "Без --http: MCP + gateway на --host/--port (режим запуска из DSH). "
+            "С --http: HTTP gateway + MCP stdio."
+        ),
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("-v", "--verbose", action="store_true")
