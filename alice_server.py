@@ -278,7 +278,10 @@ async def main_async(args):
             )
             await manager.initialize()
     else:
-        if is_mcp and not with_mcp:
+        # Чистый --http без кредов работать не может. MCP-режим (и --with-mcp
+        # в MCP-режиме) стартует динамически: менеджер появится на первом
+        # вызове инструмента с переданным auth.
+        if is_mcp:
             logger.info("MCP в динамическом режиме.")
         else:
             logger.error("Учетные данные не найдены.")

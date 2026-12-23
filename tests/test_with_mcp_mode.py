@@ -28,6 +28,19 @@ ROOT = Path(__file__).resolve().parent.parent
 # Подпроцессы alice_server.py -> это e2e-слой (см. pytest.ini / CI).
 pytestmark = pytest.mark.e2e
 
+# Без кредов сервер стартует в динамическом MCP-режиме — это и проверяем,
+# поэтому окружение должно быть чистым (как в CI).
+_AUTH_ENV = ("ALICE_TOKEN", "YANDEX_TOKEN", "ALICE_COOKIES", "ALICE_API_KEY")
+
+
+def _clean_env(tmp_path):
+    env = os.environ.copy()
+    for k in _AUTH_ENV:
+        env.pop(k, None)
+    env["HOME"] = str(tmp_path)
+    env["PYTHONPATH"] = str(ROOT)
+    return env
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -80,14 +93,14 @@ def test_parser_default_is_no_with_mcp():
     assert args.with_mcp is False
 
 
-def test_with_mcp_starts_mcp_and_http_gateway():
+def test_with_mcp_starts_mcp_and_http_gateway(tmp_path):
     """--with-mcp: stdio MCP отвечает, и HTTP gateway слушает тот же процесс."""
     port = _free_port()
     proc = subprocess.Popen(
         [sys.executable, str(ROOT / "alice_server.py"),
          "--with-mcp", "--port", str(port)],
-        cwd=str(ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True, bufsize=1,
+        cwd=str(tmp_path), env=_clean_env(tmp_path), stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
     )
     try:
         proc.stdin.write(json.dumps({
@@ -127,8 +140,44 @@ def test_with_mcp_starts_mcp_and_http_gateway():
             proc.wait(timeout=5)
 
 
+def test_http_with_mcp_without_credentials_fails_cleanly(tmp_path):
+    """--http --with-mcp без кредов: это HTTP-режим, он обязан упасть, а не стартовать."""
+    port = _free_port()
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "alice_server.py"),
+         "--http", "--with-mcp", "--port", str(port)],
+        cwd=str(tmp_path), env=_clean_env(tmp_path), stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+    )
+    try:
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    assert proc.returncode != 0
+    stderr = proc.stderr.read() if proc.stderr else ""
+    assert "Учетные данные не найдены" in stderr or "credentials" in stderr.lower()
+
+
 def test_http_with_mcp_starts_both_layers():
-    """--http --with-mcp: HTTP gateway и MCP stdio одновременно."""
+    """--http --with-mcp с кредами: HTTP gateway и MCP stdio одновременно.
+
+    Требует credentials (как и --http); без них skip с явной причиной.
+    """
+    from tests.live_support import require_credentials
+
+    require_credentials()
     port = _free_port()
     proc = subprocess.Popen(
         [sys.executable, str(ROOT / "alice_server.py"),
@@ -170,7 +219,7 @@ def test_http_with_mcp_starts_both_layers():
             proc.wait(timeout=5)
 
 
-def test_port_busy_fails_with_explicit_error():
+def test_port_busy_fails_with_explicit_error(tmp_path):
     """Занятый порт: процесс не остаётся с мёртвым gateway, а падает с понятной ошибкой.
 
     uvicorn при bind-ошибке делает sys.exit(3) внутри фоновой задачи; без
@@ -184,8 +233,8 @@ def test_port_busy_fails_with_explicit_error():
     proc = subprocess.Popen(
         [sys.executable, str(ROOT / "alice_server.py"),
          "--with-mcp", "--port", str(port)],
-        cwd=str(ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True, bufsize=1,
+        cwd=str(tmp_path), env=_clean_env(tmp_path), stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
     )
     try:
         proc.stdin.write(json.dumps({
