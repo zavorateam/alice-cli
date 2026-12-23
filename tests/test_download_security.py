@@ -150,3 +150,48 @@ def test_redirect_hop_never_carries_gproxy_auth(monkeypatch):
     assert not expert_bridge.is_gproxy_url(second_url)
     assert "Authorization" not in second_headers
     assert "Cookie" not in second_headers
+
+
+def test_is_s3_private_url_strict_origin_match():
+    """CodeQL py/incomplete-url-substring-sanitization: не подстрока, а хост."""
+    from expert_bridge import is_s3_private_url
+
+    assert is_s3_private_url(
+        "https://file-service-raw-files.s3-private.mds.yandex.net/disk/abc.bin"
+    )
+    # Подстрочная проверка раньше пропускала это — чужой хост в пути.
+    assert not is_s3_private_url(
+        "https://evil.tld/file-service-raw-files.s3-private.mds.yandex.net/x.bin"
+    )
+    assert not is_s3_private_url(
+        "https://file-service-raw-files.s3-private.mds.yandex.net.evil.tld/x.bin"
+    )
+    assert not is_s3_private_url("http://file-service-raw-files.s3-private.mds.yandex.net/x")
+    assert not is_s3_private_url("")
+
+
+def test_kv_regex_is_linear_on_backtracking_bomb():
+    """CodeQL py/redos: RE_KV не должен экспоненциально бэктрекаться."""
+    import time
+
+    from expert_bridge import RE_KV
+
+    # Раньше 25 повторов "0__" занимали секунды (экспонента).
+    bomb = "a__" + "0__" * 25
+    started = time.monotonic()
+    RE_KV.findall(bomb)
+    assert time.monotonic() - started < 0.5
+
+
+def test_public_error_text_hides_paths_and_modules():
+    from tools.gateway import _public_error_text
+
+    text = _public_error_text(
+        RuntimeError(
+            "boom at /Users/x/secret/project/tools/gateway.py in tools.manager.ChatSession"
+        )
+    )
+    assert "boom" in text
+    assert "/Users/x/secret" not in text
+    assert "tools.manager.ChatSession" not in text
+    assert _public_error_text(ValueError(""), "fallback") == "fallback"

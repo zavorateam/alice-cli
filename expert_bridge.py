@@ -34,7 +34,12 @@ logger = logging.getLogger("expert_bridge")
 RE_TAG = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL | re.IGNORECASE)
 RE_FENCED_JSON = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 RE_KV = re.compile(
-    r"^\s*(?:\d+\.\s*|[-*]\s*)?([a-z][a-z0-9_]*(?:__[a-z0-9_]+)*)\s*:\s*(.+?)\s*$",
+    # Имя ключа — один жадный класс [a-z][a-z0-9_]* (без вложенного
+    # квантификатора). Прежний вариант с (?:__[a-z0-9_]+)* давал
+    # экспоненциальный бэктрекинг на строках вида "a__0__0__..."
+    # (CodeQL py/redos). Имена с "__" по-прежнему ловятся: класс
+    # включает подчёркивание. Фильтр по known-инструментам — ниже.
+    r"^\s*(?:\d+\.\s*|[-*]\s*)?([a-z][a-z0-9_]*)\s*:\s*(.+?)\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 RE_DOLLAR = re.compile(r"^\s*\$\s+(.+?)\s*$", re.MULTILINE)
@@ -61,6 +66,7 @@ MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 MAX_DOWNLOAD_REDIRECTS = 4
 _GPROXY_HOST = "rpc.alice.yandex.ru"
 _GPROXY_PATH = "/gproxy"
+_S3_PRIVATE_HOST = "file-service-raw-files.s3-private.mds.yandex.net"
 _UA = "Mozilla/5.0 (X11; Linux x86_64; rv:158.0) Gecko/20100101 Firefox/158.0"
 
 
@@ -81,6 +87,23 @@ def is_gproxy_url(url: str) -> bool:
         parts.scheme.lower() == "https"
         and host == _GPROXY_HOST
         and path.startswith(_GPROXY_PATH)
+    )
+
+
+def is_s3_private_url(url: str) -> bool:
+    """Строгая проверка ссылки на приватный S3-хост Яндекс.Диска.
+
+    Заменяет подстрочную проверку ``host in url``: она проходила на
+    https://evil.tld/file-service-raw-files.s3-private.mds.yandex.net/...
+    и на путях с тем же текстом. Сравниваем scheme + точный host.
+    """
+    try:
+        parts = urlsplit(url or "")
+    except ValueError:
+        return False
+    return (
+        parts.scheme.lower() == "https"
+        and (parts.hostname or "").lower() == _S3_PRIVATE_HOST
     )
 
 
@@ -521,7 +544,7 @@ class ExpertBridge:
                 url = f"https://rpc.alice.yandex.ru/gproxy/get_source_file?FileGuid={guid}"
                 key = f"fg:{guid}"
                 default_title = title or f"expert_{guid[:8]}"
-            elif "file-service-raw-files.s3-private.mds.yandex.net" in raw_url:
+            elif is_s3_private_url(raw_url):
                 url = raw_url.rstrip(".,;:")
                 key = url.split("?")[0]
                 default_title = title or "file"
@@ -536,7 +559,7 @@ class ExpertBridge:
             title = src.get("DocumentTitle") or ""
             add(url, title)
             pv = src.get("preview_url") or (src.get("InputFileItemInfo") or {}).get("FileIcon")
-            if pv and "s3-private" in pv:
+            if pv and is_s3_private_url(pv):
                 add(pv, title or "preview")
 
         for title, url in RE_MD_LINK.findall(full_text or ""):

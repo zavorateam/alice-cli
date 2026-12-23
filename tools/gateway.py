@@ -833,7 +833,7 @@ def _validate_tool_args(args_json: str, schema: dict) -> tuple:
             return None, f"schema violation at {path}: {e.message}"
         if isinstance(e, _js.SchemaError):
             return None, f"invalid JSON Schema: {e.message}"
-        return None, f"validation error: {e}"
+        return None, f"validation error: {type(e).__name__}"
     return parsed, None
 
 
@@ -1034,7 +1034,7 @@ def _validate_structured_output(text, schema):
             return None, f"schema violation at {path_str}: {e.message}"
         if isinstance(e, _js.SchemaError):
             return None, f"invalid JSON Schema: {e.message}"
-        return None, f"validation error: {e}"
+        return None, f"validation error: {type(e).__name__}"
     return text, None
 
 
@@ -1407,6 +1407,41 @@ def _is_session_conflict(exc: BaseException) -> bool:
         cls.__name__ == "SessionConflictError"
         and getattr(cls, "__module__", "") == "tools.manager"
     )
+
+
+# ---------------------------------------------------------------------------
+# Безопасный текст ошибки для клиента.
+# ---------------------------------------------------------------------------
+# CodeQL py/stack-trace-exposure: отдавать str(exc) наружу нельзя — в тексте
+# исключения бывают пути, имена внутренних классов и детали реализации.
+# Наружу уходит только «безопасное» сообщение: тип ошибки + короткое
+# описание без внутренних деталей; полный текст — в лог.
+
+_MAX_PUBLIC_ERROR_LEN = 300
+
+
+def _public_error_text(exc: BaseException, fallback: str = "") -> str:
+    """Текст ошибки, пригодный для отдачи клиенту.
+
+    Берём сообщение исключения, обрезаем до разумной длины и убираем
+    внутренние детали (пути, имена модулей, стек). Если сообщения нет —
+    ``fallback`` (или имя типа). Подробности всегда пишем в лог на месте
+    вызова, а не в ответ.
+    """
+    detail = ""
+    try:
+        detail = str(exc) or ""
+    except Exception:
+        detail = ""
+    detail = " ".join(detail.split())
+    if not detail:
+        detail = fallback or type(exc).__name__
+    # Убираем абсолютные пути и ссылки на модули — типичные утечки.
+    detail = re.sub(r"(?:/[A-Za-z0-9_.\-]+){2,}", "<path>", detail)
+    detail = re.sub(r"\b(?:tools|agents|alice_cli|alice_server)\.[A-Za-z0-9_.]+", "<module>", detail)
+    if len(detail) > _MAX_PUBLIC_ERROR_LEN:
+        detail = detail[:_MAX_PUBLIC_ERROR_LEN].rstrip() + "…"
+    return detail
 
 
 # ---------------------------------------------------------------------------
@@ -2343,8 +2378,10 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
         try:
             session = await session_registry.acquire(session_id)
         except Exception as e:
+            logger.exception("chat: session acquire failed")
             return JSONResponse(
-                {"error": {"message": str(e), "type": "server_error"}},
+                {"error": {"message": _public_error_text(e, "session acquire failed"),
+                           "type": "server_error"}},
                 status_code=500,
             )
 
@@ -2418,7 +2455,8 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                         except Exception:
                             pass
                     return JSONResponse(
-                        {"error": {"message": str(_he), "type": "expert_handshake_failed"}},
+                        {"error": {"message": _public_error_text(_he, "expert handshake failed"),
+                                   "type": "expert_handshake_failed"}},
                         status_code=502,
                     )
             prompt, _expert_cont, expert_goal = _prepare_expert_prompt(
@@ -2470,12 +2508,15 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                     last = turn
             except SessionConflictError as e:
                 return JSONResponse(
-                    {"error": {"message": str(e), "type": "session_conflict"}},
+                    {"error": {"message": _public_error_text(e, "session conflict"),
+                               "type": "session_conflict"}},
                     status_code=409,
                 )
             except Exception as e:
+                logger.exception("chat: send_message failed")
                 return JSONResponse(
-                    {"error": {"message": str(e), "type": "server_error"}},
+                    {"error": {"message": _public_error_text(e, "upstream failure"),
+                               "type": "server_error"}},
                     status_code=500,
                 )
 
@@ -2697,16 +2738,19 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": model,
-                        "error": {"message": str(_e), "type": "session_conflict", "code": "session_conflict"},
+                        "error": {"message": _public_error_text(_e, "session conflict"),
+                                  "type": "session_conflict", "code": "session_conflict"},
                     })
                     return
                 except Exception as _e:
+                    logger.exception("chat stream: upstream failed")
                     yield _sse({
                         "id": completion_id,
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": model,
-                        "error": {"message": str(_e), "type": "upstream_error", "code": "upstream_error"},
+                        "error": {"message": _public_error_text(_e, "upstream failure"),
+                                  "type": "upstream_error", "code": "upstream_error"},
                     })
                     return
 
@@ -2959,12 +3003,14 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 await session.cancel_current()
                 raise
             except Exception as _e:
+                logger.exception("chat stream: server error")
                 yield _sse({
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": model,
-                    "error": {"message": str(_e), "type": "server_error", "code": "server_error"},
+                    "error": {"message": _public_error_text(_e, "server error"),
+                              "type": "server_error", "code": "server_error"},
                 })
                 return
 
@@ -3040,7 +3086,8 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
             user_input = _flatten_responses_input(body.get("input"))
         except ValueError as e:
             return JSONResponse(
-                {"error": {"message": str(e), "type": "invalid_request_error"}},
+                {"error": {"message": _public_error_text(e, "invalid input"),
+                           "type": "invalid_request_error"}},
                 status_code=400,
             )
         instructions = body.get("instructions") or ""
@@ -3121,8 +3168,10 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
         try:
             session = await session_registry.acquire(session_id)
         except Exception as e:
+            logger.exception("responses: session acquire failed")
             return JSONResponse(
-                {"error": {"message": str(e), "type": "server_error"}},
+                {"error": {"message": _public_error_text(e, "session acquire failed"),
+                           "type": "server_error"}},
                 status_code=500,
             )
         # Если есть prev_dialog_id — использовать его, чтобы продолжить историю
@@ -3146,17 +3195,22 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 )
             except SessionConflictError as e:
                 return JSONResponse(
-                    {"error": {"message": str(e), "type": "session_conflict"}},
+                    {"error": {"message": _public_error_text(e, "session conflict"),
+                               "type": "session_conflict"}},
                     status_code=409,
                 )
             except RuntimeError as e:
+                logger.exception("responses: upstream failure")
                 return JSONResponse(
-                    {"error": {"message": str(e), "type": "upstream_error"}},
+                    {"error": {"message": _public_error_text(e, "upstream failure"),
+                               "type": "upstream_error"}},
                     status_code=502,
                 )
             except Exception as e:
+                logger.exception("responses: server error")
                 return JSONResponse(
-                    {"error": {"message": str(e), "type": "server_error"}},
+                    {"error": {"message": _public_error_text(e, "server error"),
+                               "type": "server_error"}},
                     status_code=500,
                 )
             _forced = _forced_function_name(tool_choice)
@@ -3449,11 +3503,16 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                         yield await _event(e["type"], e)
                         return
             except SessionConflictError as e:
-                ev_err = seq.failed("session_conflict", str(e))
+                ev_err = seq.failed("session_conflict",
+                                    _public_error_text(e, "session conflict"))
                 yield await _event(ev_err["type"], ev_err)
                 return
             except Exception as e:
-                ev_err = seq.failed("session_conflict" if _is_session_conflict(e) else "upstream_error", str(e))
+                logger.exception("responses stream: failed")
+                ev_err = seq.failed(
+                    "session_conflict" if _is_session_conflict(e) else "upstream_error",
+                    _public_error_text(e, "upstream failure"),
+                )
                 yield await _event(ev_err["type"], ev_err)
                 return
             finally:
