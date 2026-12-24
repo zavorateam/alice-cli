@@ -183,15 +183,22 @@ def test_kv_regex_is_linear_on_backtracking_bomb():
     assert time.monotonic() - started < 0.5
 
 
-def test_public_error_text_hides_paths_and_modules():
+def test_public_error_text_never_returns_exception_text():
+    """CodeQL py/stack-trace-exposure: текст исключения наружу не уходит."""
     from tools.gateway import _public_error_text
 
     text = _public_error_text(
         RuntimeError(
             "boom at /Users/x/secret/project/tools/gateway.py in tools.manager.ChatSession"
-        )
+        ),
+        "server_error",
     )
-    assert "boom" in text
+    assert text == "internal server error"
+    assert "boom" not in text
     assert "/Users/x/secret" not in text
     assert "tools.manager.ChatSession" not in text
-    assert _public_error_text(ValueError(""), "fallback") == "fallback"
+    # Неизвестный тип — тоже безопасный фолбэк, без текста исключения.
+    assert _public_error_text(ValueError("secret"), "nope") == "internal server error"
+    assert _public_error_text(RuntimeError("x"), "session_conflict") == (
+        "session is busy with another request"
+    )
