@@ -219,12 +219,12 @@ def test_http_with_mcp_starts_both_layers():
             proc.wait(timeout=5)
 
 
-def test_port_busy_fails_with_explicit_error(tmp_path):
-    """Занятый порт: процесс не остаётся с мёртвым gateway, а падает с понятной ошибкой.
+def test_port_busy_keeps_mcp_alive_and_warns(tmp_path):
+    """Занятый порт в режиме --with-mcp: MCP продолжает работать, gateway — нет.
 
-    uvicorn при bind-ошибке делает sys.exit(3) внутри фоновой задачи; без
-    перехвата это отменяет asyncio.run и MCP умирает с невнятным CancelledError.
-    Проверяем, что в stderr есть внятное сообщение про gateway.
+    Раньше процесс падал целиком, и рестарт DSH (старый процесс ещё держит
+    порт) ломал MCP-инструмент с "Request timed out" на initialize.
+    Теперь: initialize отвечает, в stderr — предупреждение про gateway.
     """
     port = _free_port()
     holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -243,23 +243,21 @@ def test_port_busy_fails_with_explicit_error(tmp_path):
                        "clientInfo": {"name": "t", "version": "1"}},
         }) + "\n")
         proc.stdin.flush()
-        try:
-            proc.wait(timeout=45)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+        line = proc.stdout.readline()
+        resp = json.loads(line)
+        assert resp["result"]["serverInfo"]["name"] == "yandex-alice-server"
+        assert proc.poll() is None, "MCP-процесс умер из-за занятого порта"
     finally:
         try:
             proc.stdin.close()
         except OSError:
             pass
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
         holder.close()
 
     stderr = proc.stderr.read() if proc.stderr else ""
-    assert proc.returncode != 0, "процесс не должен оставаться живым при занятом порте"
-    assert "HTTP gateway" in stderr or "address already in use" in stderr, stderr[-500:]
+    assert "HTTP gateway не поднялся" in stderr or "bind занят" in stderr, stderr[-500:]

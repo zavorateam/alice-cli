@@ -335,12 +335,30 @@ async def main_async(args):
 
     http_task = asyncio.create_task(_serve_http())
     try:
-        await _wait_http_ready(server, http_task)
+        try:
+            await _wait_http_ready(server, http_task)
+        except RuntimeError as e:
+            # Занятый порт: в MCP-режиме DSH (--with-mcp без --http) gateway
+            # не критичен — MCP-инструменты должны работать даже если старый
+            # процесс ещё держит порт. Иначе рестарт DSH ломает MCP целиком
+            # ("Request timed out" на initialize). В чистом HTTP-режиме
+            # (--http --with-mcp) по-прежнему падаем: там gateway обязателен.
+            if is_mcp:
+                logger.warning(
+                    "HTTP gateway не поднялся (%s) — продолжаю только MCP. "
+                    "Порт %s, вероятно, занят другим процессом.",
+                    e, args.port,
+                )
+                await _stop_http_task(http_task)
+                http_task = None
+            else:
+                raise
         await mcp.run_stdio()
     finally:
         # MCP-поток закрылся (DSH остановился / stdin EOF) -> гасим gateway.
-        server.should_exit = True
-        await _stop_http_task(http_task)
+        if http_task is not None:
+            server.should_exit = True
+            await _stop_http_task(http_task)
         try:
             await session_registry.close()
         finally:
