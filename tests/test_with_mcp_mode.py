@@ -170,13 +170,15 @@ def test_http_with_mcp_without_credentials_fails_cleanly(tmp_path):
     assert "Учетные данные не найдены" in stderr or "credentials" in stderr.lower()
 
 
+@pytest.mark.live
 def test_http_with_mcp_starts_both_layers():
     """--http --with-mcp с кредами: HTTP gateway и MCP stdio одновременно.
 
     Требует credentials (как и --http); без них skip с явной причиной.
     """
-    from tests.live_support import require_credentials
+    from tests.live_support import require_credentials, require_live
 
+    require_live()
     require_credentials()
     port = _free_port()
     proc = subprocess.Popen(
