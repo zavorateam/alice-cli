@@ -33,7 +33,7 @@
 
 ## Требования
 
-`Python 3.10+` (Windows, macOS, Linux).
+`Python 3.11+` (Windows, macOS, Linux).
 
 ```bash
 git clone https://github.com/zavorateam/alice-cli.git
@@ -631,19 +631,22 @@ subagent-model-selection-settings:
 ## Архитектура
 
 ```text
-alice_cli.py        интерактивный CLI
-alice_server.py     WebSocket/RPC клиент, FastAPI, MCP stdio
-alice_auth.py       OAuth/cookies, device UUID, healthcheck, права файлов
-agents/             встроенные агенты и registry
+alice_cli.py        интерактивный CLI и wiring tool bridges / Meeseeks
+alice_server.py     FastAPI /chat, OpenAI gateway composition и MCP stdio startup
+alice_auth.py       credentials, OAuth/cookies, device UUID и healthcheck
+agents/             встроенные агенты, AgentRegistry и discovery
+config/              typed TOML config, schema, includes и provenance
 tool_contract.py    единый парсер/формат tool-call (CLI/gateway/Expert)
 tool_bridge.py      исполнение tools с approval
-local_tools.py      shell/files/meeseeks/MCP tools
-tools/gateway.py    OpenAI gateway, модели, сессии, tool-loop
+local_tools.py      shell/filesystem/MCP stdio client
+meeseeks.py         CLI-side Meeseeks worker pool (не Alice-facing MCP job server)
+tools/manager.py    AliceAgentManager, ChatSession, SessionRegistry, AliceMcpServer
+tools/gateway.py    OpenAI gateway, model catalogue, ResponseStore, SSE/tool-loop
+tools/transport.py  Alice WebSocket/RPC transport, reconnect и capabilities
 expert_prompt.py    контракт Expert и формат результата
 expert_bridge.py    цикл handshake/task/observation для Expert
-tools/transport.py  WebSocket/RPC транспорт и capabilities
-tests/              pytest
-docs/               отчёты о проверках и известных ограничениях
+tests/              unit/integration/e2e/live pytest suites
+docs/               отчёты о проверках, протоколах и известных ограничениях
 ```
 
 Транспорт: WebSocket `wss://uniproxy.alice.yandex.ru/uni.ws`, RPC
@@ -654,11 +657,23 @@ docs/               отчёты о проверках и известных о�
 
 ```bash
 pip install -r requirements-dev.txt
-.venv/bin/python -m pytest tests -q
+.venv/bin/python -m pytest tests -q --strict-markers -ra
+.venv/bin/python -m pytest tests -q -m "unit and not live"
+.venv/bin/python -m pytest tests -q -m "integration and not live"
+.venv/bin/python -m pytest tests -q -m "e2e and not live"
 git diff --check
 ```
 
-Актуальный прогон: **829 passed** (Python 3.10/3.12/3.14).
+Немаркированные тесты автоматически относятся к `unit`. При нескольких слоях
+`unit`/`integration`/`e2e` сборка падает на этапе collection. CI запускает
+взаимоисключающие unit, integration и e2e слои на Python 3.11–3.15.
+Live-тесты выполняются отдельно и только по явному согласию на реальные запросы:
+
+```bash
+ALICE_LIVE=1 .venv/bin/python -m pytest tests -q -m live
+```
+
+`skipped` означает, что сценарий не запускался; его нельзя учитывать как `passed`.
 
 ## Безопасность
 

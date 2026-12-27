@@ -54,3 +54,28 @@ class FakeManager:
 @pytest.fixture
 def fake_manager():
     return FakeManager()
+
+
+def pytest_collection_modifyitems(config, items):
+    """Assign every non-live test to exactly one executable CI layer.
+
+    `live` is an orthogonal opt-in qualifier: it can accompany one layer or
+    stand alone, but it must never be run by the default CI selectors.
+    Unmarked non-live tests become unit tests by default.
+    """
+    del config
+    categories = {"unit", "integration", "e2e"}
+    violations = []
+    for item in items:
+        names = {mark.name for mark in item.iter_markers()}
+        selected = names.intersection(categories)
+        if "live" in names:
+            if "unit" in selected or len(selected) > 1:
+                violations.append(f"{item.nodeid}: live test has conflicting layer marks {sorted(selected)}")
+            continue
+        if len(selected) > 1:
+            violations.append(f"{item.nodeid}: multiple CI layers {sorted(selected)}")
+        elif not selected:
+            item.add_marker(pytest.mark.unit)
+    if violations:
+        raise pytest.UsageError("pytest layer assignment is not exclusive:\n" + "\n".join(violations))

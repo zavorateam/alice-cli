@@ -244,6 +244,23 @@ def test_every_response_echoes_request_id(mcp_proc):
         assert resp.get("id") is not None
 
 
+def test_notifications_initialized_has_no_response(mcp_proc):
+    """An initialized notification has no response; the next response is ping."""
+    _init(mcp_proc)
+    mcp_proc.stdin.write(json.dumps({
+        "jsonrpc": "2.0", "method": "notifications/initialized",
+    }) + "\n")
+    mcp_proc.stdin.flush()
+
+    ready, _, _ = select.select([mcp_proc.stdout], [], [], 0.25)
+    assert not ready, "notifications/initialized must not produce a JSON-RPC response"
+
+    pong = _send(mcp_proc, "ping", req_id=2)
+    assert pong.get("result") == {}
+    ready, _, _ = select.select([mcp_proc.stdout], [], [], 0.15)
+    assert not ready, "unexpected extra JSON-RPC response after ping"
+
+
 def test_stdout_is_pure_json_stderr_has_logs(mcp_proc):
     _init(mcp_proc)
     _send(mcp_proc, "ping", req_id=2)

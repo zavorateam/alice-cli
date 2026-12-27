@@ -4,6 +4,8 @@ import inspect
 import re
 from pathlib import Path
 
+import pytest
+
 
 # ---------------- Bug 1: --dialog-id путь не падает на NameError ----------------
 
@@ -101,6 +103,7 @@ def test_warm_up_covers_pro_and_base():
     assert "alice-pro" in body, "warm_up не проверяет alice-pro"
 
 
+@pytest.mark.integration
 def test_chat_rejects_unavailable_model():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -167,6 +170,7 @@ def test_tool_definitions_injected_into_prompt():
     assert "<tool_call>" in out
 
 
+@pytest.mark.integration
 def test_tool_choice_invalid_returns_400():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
