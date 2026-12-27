@@ -7,6 +7,8 @@ import asyncio
 import os
 import signal
 
+import pytest
+
 from local_tools import McpStdioClient, ShellTool, sanitize_shell_env
 
 
@@ -103,6 +105,8 @@ def test_kill_process_group_uses_killpg(monkeypatch):
     assert calls == [(424242, signal.SIGKILL)]
 
 
+@pytest.mark.e2e
+@pytest.mark.skipif(os.name == "nt", reason="shell timeout test uses POSIX shell syntax")
 def test_shell_timeout_returns_promptly():
     """Таймаут не должен зависать: killpg + wait завершаются быстро."""
     loop = asyncio.new_event_loop()

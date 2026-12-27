@@ -90,6 +90,7 @@ def test_alice_cli_explicit_invalid_token_is_rejected_without_fallback(tmp_path)
     assert "Traceback" not in r.stderr
 
 
+@pytest.mark.live
 def test_alice_cli_fake_token_gets_rejected_by_real_healthcheck(tmp_path):
     """Формально валидный (y0_...) но поддельный токен: CLI разбирает creds,
     идёт в настоящий verify_credentials и выходит с понятной ошибкой
@@ -98,6 +99,9 @@ def test_alice_cli_fake_token_gets_rejected_by_real_healthcheck(tmp_path):
     Это единственный сетевой, но офлайново-детерминированный шаг: и отказ
     Яндекса, и отсутствие сети дают одинаковый контракт (Healthcheck + rc 1).
     """
+    from tests.live_support import require_live
+
+    require_live()
     r = _run_cli(tmp_path, "--token", "y0_fake_token_for_contract_test",
                  "--no-tools", "--no-meeseeks", timeout=60.0)
     out = _ANSI.sub("", r.stdout)

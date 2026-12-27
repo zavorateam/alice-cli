@@ -34,7 +34,6 @@ else:
     _sdk_error_detail = None
 
 pytestmark = [
-    pytest.mark.e2e,
     pytest.mark.integration,
     pytest.mark.skipif(openai_sdk is None,
                        reason=SDK_SKIP_REASON + (f" [{_sdk_error_detail}]" if _sdk_error_detail else "")),

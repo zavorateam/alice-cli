@@ -9,6 +9,8 @@ from fastapi.testclient import TestClient
 
 from tools.gateway import ModelCatalog, attach_openai_routes
 
+pytestmark = pytest.mark.integration
+
 
 class _SlowSession:
     """Yield-ит turn-ы с задержкой между ними — позволяет проверить realtime."""

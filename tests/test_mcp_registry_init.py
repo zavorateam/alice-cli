@@ -10,6 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.mark.e2e
 def test_import_has_no_side_effect_on_registry():
     """Импорт agents пакета НЕ должен заполнять registry (subprocess, чистое окружение)."""
     script = (
