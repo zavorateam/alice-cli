@@ -6,6 +6,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import stat
 import sys
 import threading
@@ -58,6 +59,14 @@ _SECRET_KEYS = {
     "session_token", "sid", "client_secret", "api_key", "apikey",
     "password", "passwd", "secret",
 }
+_SECRET_KEYS_NORMALIZED = {
+    re.sub(r"[^a-z0-9]", "", key.lower()) for key in _SECRET_KEYS
+}
+
+
+def _is_secret_key(key: str) -> bool:
+    """Match known secret field names independent of snake/camel/kebab casing."""
+    return re.sub(r"[^a-z0-9]", "", key.lower()) in _SECRET_KEYS_NORMALIZED
 
 
 def _redact(value, key: str = ""):
@@ -65,7 +74,7 @@ def _redact(value, key: str = ""):
         return {k: _redact(v, k) for k, v in value.items()}
     if isinstance(value, list):
         return [_redact(v, key) for v in value]
-    if key.lower() in _SECRET_KEYS and isinstance(value, str) and value:
+    if _is_secret_key(key) and isinstance(value, str) and value:
         return f"<redacted:{len(value)}>"
     if isinstance(value, str) and len(value) > 4000:
         return value[:4000] + f"…<truncated:{len(value)}>"

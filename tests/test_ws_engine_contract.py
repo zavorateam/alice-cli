@@ -459,20 +459,36 @@ def test_debug_tap_restricts_permissions_redacts_known_fields_and_caps_size(
     transport._tap("in", {"directive": {"header": {"name": "Test"},
                                          "payload": {"token": "known-secret",
                                                      "auth_token": "auth-secret",
+                                                     "authToken": "camel-auth-secret",
                                                      "device_uuid": "device-secret",
+                                                     "deviceUuid": "camel-device-uuid-secret",
+                                                     "deviceUUID": "upper-device-uuid-secret",
+                                                     "deviceId": "camel-device-id-secret",
                                                      "client_uuid": "client-uuid-secret",
+                                                     "clientUuid": "camel-client-uuid-secret",
                                                      "sessionid": "session-id-secret",
+                                                     "sessionId": "camel-session-id-secret",
                                                      "sid": "sid-secret",
+                                                     "apiKey": "camel-api-key-secret",
+                                                     "clientSecret": "camel-client-secret",
                                                      "password": "password-secret",
                                                      "text": "private conversation"}}})
     assert dump.stat().st_mode & 0o777 == 0o600
     content = dump.read_text(encoding="utf-8")
     assert "known-secret" not in content
     assert "auth-secret" not in content
+    assert "camel-auth-secret" not in content
     assert "device-secret" not in content
+    assert "camel-device-uuid-secret" not in content
+    assert "upper-device-uuid-secret" not in content
+    assert "camel-device-id-secret" not in content
     assert "client-uuid-secret" not in content
+    assert "camel-client-uuid-secret" not in content
     assert "session-id-secret" not in content
+    assert "camel-session-id-secret" not in content
     assert "sid-secret" not in content
+    assert "camel-api-key-secret" not in content
+    assert "camel-client-secret" not in content
     assert "password-secret" not in content
     assert "private conversation" in content
     first_size = dump.stat().st_size
