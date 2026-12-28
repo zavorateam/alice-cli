@@ -944,6 +944,13 @@ class AgentRegistry:
                         continue
                 except TypeError:
                     continue
+                # Класс, импортированный из другого модуля агентов (например,
+                # ExpertAgent внутри observer.py), не принадлежит этому модулю:
+                # регистрировать его повторно незачем — иначе счётчик found
+                # растёт, а число уникальных id нет. Считаем только классы,
+                # объявленные в самом модуле.
+                if getattr(cls, "__module__", None) != full_name:
+                    continue
                 try:
                     instance = cls()
                     self.register(instance)
