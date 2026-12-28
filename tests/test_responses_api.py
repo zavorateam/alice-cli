@@ -104,6 +104,30 @@ def test_responses_input_items():
     assert "hi" in session.prompts[0]
 
 
+def test_responses_validation_errors_do_not_echo_internal_exception_details():
+    client, _ = _client(["unused"])
+    malformed_input = client.post("/v1/responses", json={
+        "model": "alice-base",
+        "input": [{"type": "SECRET_SENTINEL_INPUT"}],
+    })
+    assert malformed_input.status_code == 400
+    assert malformed_input.json()["error"]["message"] == (
+        "input contains an unsupported or malformed item"
+    )
+    assert "SECRET_SENTINEL_INPUT" not in malformed_input.text
+
+    malformed_schema = client.post("/v1/responses", json={
+        "model": "alice-base", "input": "hi",
+        "tools": [{"type": "function", "name": "lookup", "strict": False,
+                   "parameters": {"type": "SECRET_SENTINEL_SCHEMA"}}],
+    })
+    assert malformed_schema.status_code == 400
+    assert malformed_schema.json()["error"]["message"] == (
+        "tools[0].function.parameters must be a valid JSON Schema"
+    )
+    assert "SECRET_SENTINEL_SCHEMA" not in malformed_schema.text
+
+
 def test_responses_message_mixed_text_content_preserves_order():
     client, session = _client(["ok"])
     response = client.post("/v1/responses", json={

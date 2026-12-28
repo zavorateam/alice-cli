@@ -330,6 +330,35 @@ def test_chat_contract_absent_defaults_and_actual_booleans_are_accepted():
             }},
         })
         assert formatted.status_code == 200, formatted.text[:500]
+
+
+def test_chat_validation_errors_do_not_echo_internal_exception_details():
+    client, _ = _client(["unused"])
+    malformed_history = client.post("/v1/chat/completions", json={
+        "model": "alice-base",
+        "messages": [{"role": "SECRET_SENTINEL_ROLE", "content": "hi"}],
+    })
+    assert malformed_history.status_code == 400
+    assert malformed_history.json()["error"]["message"] == (
+        "messages contain an unsupported or malformed item"
+    )
+    assert "SECRET_SENTINEL_ROLE" not in malformed_history.text
+
+    malformed_schema = client.post("/v1/chat/completions", json={
+        "model": "alice-base",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {
+            "name": "lookup",
+            "parameters": {"type": "SECRET_SENTINEL_SCHEMA"},
+        }}],
+    })
+    assert malformed_schema.status_code == 400
+    assert malformed_schema.json()["error"]["message"] == (
+        "tools[0].function.parameters must be a valid JSON Schema"
+    )
+    assert "SECRET_SENTINEL_SCHEMA" not in malformed_schema.text
+
+
 def test_chat_non_strict_function_tools_accept_false_and_null():
     client, _ = _client(["tool accepted"])
     for strict in (False, None):

@@ -1072,9 +1072,11 @@ def _validate_tool_request(tools: List[dict], tool_choice,
                 try:
                     import jsonschema as _js
                     _js.Draft202012Validator.check_schema(params)
-                except Exception as e:
-                    return {"error": {"message": f"tools[{i}].function.parameters is not a valid "
-                                                  f"JSON Schema: {e}",
+                except Exception:
+                    return {"error": {"message": (
+                                                  f"tools[{i}].function.parameters must be a valid "
+                                                  "JSON Schema"
+                                      ),
                                       "type": "invalid_request_error"}}
     try:
         schema_prompt_bytes = sum(
@@ -2821,9 +2823,12 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
         # for the text-only DSH history contract.
         try:
             _flatten_messages(messages)
-        except ValueError as e:
+        except ValueError:
             return JSONResponse(
-                {"error": {"message": str(e), "type": "invalid_request_error"}},
+                {"error": {
+                    "message": "messages contain an unsupported or malformed item",
+                    "type": "invalid_request_error",
+                }},
                 status_code=400,
             )
 
@@ -3636,9 +3641,12 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
             return JSONResponse(_tool_choice_error, status_code=400)
         try:
             user_input = _flatten_responses_input(body.get("input"))
-        except ValueError as e:
+        except ValueError:
             return JSONResponse(
-                {"error": {"message": str(e), "type": "invalid_request_error"}},
+                {"error": {
+                    "message": "input contains an unsupported or malformed item",
+                    "type": "invalid_request_error",
+                }},
                 status_code=400,
             )
         # Validate structured-output controls before catalogue or session work.
