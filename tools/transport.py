@@ -52,9 +52,10 @@ _DEBUG_FRAME_DUMP_LOCK = threading.Lock()
 # остаётся приватными данными. На POSIX файл создаётся с mode 0600, без symlink
 # и hardlink targets, с блокировкой и пределом 10 MiB. На других ОС отключён.
 _SECRET_KEYS = {
-    "authorization", "token", "access_token", "refresh_token", "cookie",
-    "cookies", "icookie", "cookie_dict", "device_id", "uuid", "session_id",
-    "client_secret", "api_key",
+    "authorization", "token", "auth_token", "access_token", "refresh_token",
+    "cookie", "cookies", "icookie", "cookie_dict", "device_id", "device_uuid",
+    "uuid", "session_id", "session_key", "session_token", "client_secret",
+    "api_key", "apikey", "password", "passwd", "secret",
 }
 
 
@@ -94,8 +95,6 @@ def _tap(direction: str, data: dict) -> None:
             "data": _redact(data),
         }
         payload = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
-        if len(payload) > MAX_DEBUG_TAP_BYTES:
-            return
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
         flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(path, flags, 0o600)
@@ -106,6 +105,8 @@ def _tap(direction: str, data: dict) -> None:
             os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
+                if len(payload) > MAX_DEBUG_TAP_BYTES:
+                    return
                 current_size = os.fstat(fd).st_size
                 if current_size > MAX_DEBUG_TAP_BYTES:
                     return

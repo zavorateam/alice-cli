@@ -399,10 +399,16 @@ def test_debug_tap_restricts_permissions_redacts_known_fields_and_caps_size(
 
     transport._tap("in", {"directive": {"header": {"name": "Test"},
                                          "payload": {"token": "known-secret",
+                                                     "auth_token": "auth-secret",
+                                                     "device_uuid": "device-secret",
+                                                     "password": "password-secret",
                                                      "text": "private conversation"}}})
     assert dump.stat().st_mode & 0o777 == 0o600
     content = dump.read_text(encoding="utf-8")
     assert "known-secret" not in content
+    assert "auth-secret" not in content
+    assert "device-secret" not in content
+    assert "password-secret" not in content
     assert "private conversation" in content
     first_size = dump.stat().st_size
     assert 0 < first_size <= 1024
