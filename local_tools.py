@@ -1201,8 +1201,8 @@ class DownloadAttachmentTool(LocalTool):
     на диск пользователя. В отличие от blind-scan — только по явному
     вызову агента: {"tool": "download_attachment", "args": {...}}.
 
-    Регистрируется ExpertBridge с downloader'ом, привязанным к _download()
-    (уже умеет RPC-headers + Playwright fallback для gproxy).
+    Регистрируется ExpertBridge с downloader'ом, привязанным к _download().
+    Загрузчик использует HTTPS с проверкой адресов и закреплённым DNS resolver.
     """
     name = "download_attachment"
     description = (
@@ -1252,7 +1252,7 @@ class DownloadAttachmentTool(LocalTool):
             return ToolResult(False, "", f"download error: {e}")
 
         if not path:
-            return ToolResult(False, "", "Не удалось скачать (HTTP + Playwright оба вернули None)")
+            return ToolResult(False, "", "Не удалось скачать файл через защищённый HTTPS downloader")
 
         size = 0
         try:

@@ -69,7 +69,7 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-Дополнительные зависимости Playwright нужны только для необязательного browser-компонента:
+Playwright не нужен для обычной работы CLI или HTTP gateway. Он используется вспомогательными browser diagnostics/live scripts, например `tools/browser_tap.py` и `tools/browser_expert_test.py`:
 
 ```bash
 python -m pip install -r requirements-optional.txt
