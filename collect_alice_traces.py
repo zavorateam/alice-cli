@@ -56,7 +56,7 @@ _started = time.monotonic()
 
 HOME = os.path.expanduser("~")
 _secret_values = []
-for _name in ("ALICE_TOKEN", "YANDEX_TOKEN", "ALICE_COOKIES", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+for _name in ("ALICE_API_KEY", "DSH_SESSION_KEY", "ALICE_TOKEN", "ALICE_CLI_TOKEN", "ALICE_AUTH", "YANDEX_TOKEN", "ALICE_COOKIES", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
     _value = os.environ.get(_name, "")
     if _value and len(_value) >= 4:
         _secret_values.append(_value)
@@ -80,12 +80,13 @@ for _p in ("token.txt", ".alice_token", ".alice_cookies", "cookies.txt"):
     except Exception:
         pass
 _secret_values = sorted(set(_secret_values), key=len, reverse=True)
-_SECRET_KEY = re.compile(r"(^|[_-])(authorization|cookie|cookies|token|access_token|refresh_token|secret|password|credential|api_key|apikey|icookie|session_id|sessionid2|spravka|yandexuid|alice_uuid|ya24|hf_token|hugging_face_hub_token|auth|uuid|uuid4|client_uuid|deviceUuid|deviceUUID|deviceId|device_uuid|device_id|x-ya-uuid|x-ya-device-id|file.?guid|signature)([_-]|$)", re.I)
+_SECRET_KEY = re.compile(r"(^|[_-])(authorization|cookie|cookies|token|access_token|refresh_token|secret|password|credential|api_key|apikey|icookie|session_id|session_key|session_token|sessionid|sessionid2|sid|spravka|yandexuid|alice_uuid|ya24|hf_token|hugging_face_hub_token|auth|uuid|uuid4|client_uuid|deviceUuid|deviceUUID|deviceId|device_uuid|device_id|x-ya-uuid|x-ya-device-id|file.?guid|signature)([_-]|$)", re.I)
 _TOKEN_RE = re.compile(r"y0_[A-Za-z0-9._~+/-]{3,}={0,2}")
 _HEADER_RE = re.compile(r"(?im)\b(authorization\s*:\s*(?:oauth|bearer)?\s*)[^\s,;]+")
 _COOKIE_HEADER_RE = re.compile(r"(?im)\b(cookie\s*:\s*)[^\r\n]+")
 _COOKIE_KV_RE = re.compile(r"(?i)\b(Session_id|sessionid2|spravka|icookie|yandexuid|alice_uuid|ya24|_yasc|yp|ys|L|i)\s*(?:=|:)\s*[^;\s,]+")
 _DEVICE_RE = re.compile(r"(?i)\b(uuid|client_uuid|device_uuid|x-ya-device-id|x-ya-uuid)\s*[:=]\s*[^\s,;]+")
+_FREE_TEXT_SECRET_KV_RE = re.compile(r"(?i)(?<![\w.-])(?P<key>api[_-]?key|apikey|password|secret|access[_-]?token|refresh[_-]?token|session(?:[_-]?(?:id|key|token))?|sessionid2|sid)(?![\w.-])(?P<sep>\s*[:=]\s*)(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;&]+?)(?=[\s,;&]|[.!?](?:\s|$)|$)")
 _URL_SECRET_NAMES = re.compile(r"token|secret|signature|sig|auth|cookie|session|password|key|fileguid|access", re.I)
 
 # Pull secret values from configured MCP environment blocks too. Those values
@@ -161,6 +162,7 @@ def _safe_text(value):
     s = _HEADER_RE.sub(lambda m: m.group(1) + "[REDACTED]", s)
     s = _COOKIE_HEADER_RE.sub(lambda m: m.group(1) + "[REDACTED]", s)
     s = _COOKIE_KV_RE.sub(lambda m: m.group(1) + "=[REDACTED]", s)
+    s = _FREE_TEXT_SECRET_KV_RE.sub(lambda m: m.group("key") + m.group("sep") + "[REDACTED]", s)
     s = _DEVICE_RE.sub(lambda m: m.group(1) + "=[REDACTED_DEVICE_ID]", s)
     for secret in _secret_values:
         if secret and len(secret) >= 4: s = s.replace(secret, "[REDACTED_SECRET]")
@@ -387,9 +389,10 @@ _TOKEN_RE = re.compile(r"y0_[A-Za-z0-9._~+/-]{3,}={0,2}")
 _HEADER_RE = re.compile(r"(?im)\b(authorization\s*:\s*(?:oauth|bearer)?\s*)[^\s,;]+")
 _COOKIE_RE = re.compile(r"(?im)\b(cookie\s*:\s*)[^\r\n]+")
 _COOKIE_KV_RE = re.compile(r"(?i)\b(Session_id|sessionid2|spravka|icookie|yandexuid|alice_uuid|ya24|_yasc|yp|ys|L|i)\s*(?:=|:)\s*[^;\s,]+")
-_SECRET_KEYS = re.compile(r"authorization|cookie|token|secret|password|credential|api.?key|icookie|session.?id|spravka|yandexuid|alice_uuid|uuid|uuid4|client_uuid|deviceUuid|deviceUUID|deviceId|device.?uuid|device.?id|file.?guid|signature|hf_token|hugging_face_hub_token", re.I)
+_SECRET_KEYS = re.compile(r"authorization|cookie|token|secret|password|credential|api.?key|icookie|session.?(?:id|key|token)|sessionid|spravka|yandexuid|alice_uuid|uuid|uuid4|client_uuid|deviceUuid|deviceUUID|deviceId|device.?uuid|device.?id|file.?guid|signature|hf_token|hugging_face_hub_token", re.I)
+_FREE_TEXT_SECRET_KV_RE = re.compile(r"(?i)(?<![\w.-])(?P<key>api[_-]?key|apikey|password|secret|access[_-]?token|refresh[_-]?token|session(?:[_-]?(?:id|key|token))?|sessionid2|sid)(?![\w.-])(?P<sep>\s*[:=]\s*)(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;&]+?)(?=[\s,;&]|[.!?](?:\s|$)|$)")
 _SECRET_VALUES = []
-for _env_name in ("ALICE_TOKEN", "YANDEX_TOKEN", "ALICE_COOKIES", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+for _env_name in ("ALICE_API_KEY", "DSH_SESSION_KEY", "ALICE_TOKEN", "ALICE_CLI_TOKEN", "ALICE_AUTH", "YANDEX_TOKEN", "ALICE_COOKIES", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
     _env_value = os.environ.get(_env_name, "")
     if len(_env_value) >= 4:
         _SECRET_VALUES.append(_env_value)
@@ -420,6 +423,7 @@ def safe_text(value):
     text = _HEADER_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
     text = _COOKIE_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
     text = _COOKIE_KV_RE.sub(lambda m: m.group(1) + "=[REDACTED]", text)
+    text = _FREE_TEXT_SECRET_KV_RE.sub(lambda m: m.group("key") + m.group("sep") + "[REDACTED]", text)
     for _secret in _SECRET_VALUES:
         if len(_secret) >= 4:
             text = text.replace(_secret, "[REDACTED_SECRET]")
@@ -1201,9 +1205,12 @@ def run_capture(args: argparse.Namespace) -> int:
     return 0 if exit_code == 0 else exit_code
 
 def redact_for_archive(value: Any, key: Optional[str] = None) -> Any:
-    if key and re.search(r"(^|[_-])(authorization|cookie|cookies|token|secret|password|credential|api_key|apikey|icookie|session_id|sessionid2|spravka|auth|uuid|uuid4|client_uuid|deviceUuid|deviceUUID|deviceId|device_uuid|hf_token|hugging_face_hub_token)([_-]|$)", key, re.I):
-        if key.lower() not in ("auth_type",):
-            return "[REDACTED]"
+    if key and key.lower() != "auth_type" and re.search(
+        r"(^|[_-])(authorization|cookie|cookies|token|secret|password|credential|api_key|apikey|icookie|session_id|session_key|session_token|sessionid|sessionid2|sid|spravka|auth|uuid|uuid4|client_uuid|deviceUuid|deviceUUID|deviceId|device_uuid|hf_token|hugging_face_hub_token)([_-]|$)",
+        key,
+        re.IGNORECASE,
+    ):
+        return "[REDACTED]"
     if isinstance(value, dict):
         return {k: redact_for_archive(v, str(k)) for k, v in value.items()}
     if isinstance(value, list):
@@ -1212,6 +1219,11 @@ def redact_for_archive(value: Any, key: Optional[str] = None) -> Any:
         s = value
         s = re.sub(r"y0_[A-Za-z0-9._~+/-]{3,}={0,2}", "[REDACTED_OAUTH_TOKEN]", s)
         s = re.sub(r"(?i)\b(Session_id|sessionid2|spravka|icookie|yandexuid|alice_uuid|ya24|_yasc|yp|ys|L|i)\s*(?:=|:)\s*[^;\s,]+", r"\1=[REDACTED]", s)
+        s = re.sub(r"(?i)(?<![\w.-])(?:api[_-]?key|apikey|password|secret|access[_-]?token|refresh[_-]?token|session(?:[_-]?(?:id|key|token))?|sessionid2|sid)(?![\w.-])(\s*[:=]\s*)(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;&]+?)(?=[\s,;&]|[.!?](?:\s|$)|$)", lambda m: m.group(0).split(m.group(1), 1)[0] + m.group(1) + "[REDACTED]", s)
+        for env_name in ("ALICE_API_KEY", "DSH_SESSION_KEY", "ALICE_TOKEN", "ALICE_CLI_TOKEN", "ALICE_AUTH", "YANDEX_TOKEN", "ALICE_COOKIES", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+            secret = os.environ.get(env_name, "")
+            if len(secret) >= 4:
+                s = s.replace(secret, "[REDACTED_SECRET]")
         if Path.home().as_posix() not in ("", "/"):
             s = s.replace(Path.home().as_posix(), "~")
         return s

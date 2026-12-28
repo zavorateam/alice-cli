@@ -228,7 +228,13 @@ class AgentRegistry:
         return self._default_agent_id or DEFAULT_AGENT_ID
 
     def get_default(self) -> AliceAgent:
-        """default_agent: настроенный (ConfigModel) > "pro" > первый по порядку."""
+        """Вернуть доступный default: configured id > Pro > первый enabled.
+
+        Явно настроенный, но отключённый агент — ошибка конфигурации выбора:
+        молчаливый переход на другой профиль скрыл бы `enabled = false`.
+        Для неявного встроенного default допускается переход к первому
+        доступному агенту, если Pro отключён.
+        """
         configured = self._default_agent_id
         if configured:
             agent = self._agents.get(configured)
@@ -237,18 +243,21 @@ class AgentRegistry:
                     if aid.lower() == configured.lower():
                         agent = candidate
                         break
-            if agent is not None:
+            if agent is not None and self._is_enabled(agent):
                 return agent
             # Fail fast: явно настроенный, но отсутствующий default — ошибка,
-            # а не тихая подмена другим агентом (§0.5).
+            # как и явно настроенный отключённый default: не подменяем его
+            # другим агентом (§0.5, §2.1).
             raise AgentNotFoundError(configured, self.known_ids())
         agent = self._agents.get(DEFAULT_AGENT_ID)
-        if agent is not None:
+        if agent is not None and self._is_enabled(agent):
             return agent
         for agent in self._agents.values():
-            return agent
+            if self._is_enabled(agent):
+                return agent
         raise RuntimeError(
-            "Реестр агентов пуст. auto_discover ничего не зарегистрировал. "
+            "В реестре нет доступных агентов: все зарегистрированные агенты отключены "
+            "или auto_discover ничего не зарегистрировал. "
             "Запусти с -v, чтобы увидеть причины."
         )
 
@@ -716,6 +725,14 @@ class AgentRegistry:
             if mapped is None:
                 # Агент ещё не обнаружен: resolve() бросит AgentNotFoundError
                 # (fail fast), карту не засоряем.
+                continue
+            # Явный mapping задаёт владельца ключа, но не отменяет запрет
+            # enabled=false. Иначе alias попадал бы в карту, а resolve(alias)
+            # возвращал отключённый агент через ветку точного alias.
+            if not self._is_enabled_for(mapped, overrides.get(mapped.id)):
+                # Mapping имеет приоритет над исходным alias другого агента:
+                # не оставляем старого владельца видимым в autocomplete.
+                new_map.pop(alias, None)
                 continue
             existing = new_map.get(alias)
             if existing is not None and existing.id != mapped.id:

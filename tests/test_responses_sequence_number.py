@@ -209,6 +209,7 @@ def test_tool_arguments_invalid_uses_new_failed_structure():
         "model": "alice-base", "input": "w",
         "stream": True,
         "tools": [{"type": "function", "name": "w",
+                   "strict": False,
                    "parameters": {"type": "object",
                                   "properties": {"units": {"type": "string", "enum": ["c", "f"]}},
                                   "required": ["units"]}}],

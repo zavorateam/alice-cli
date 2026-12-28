@@ -42,6 +42,7 @@ from agents.errors import (
 )
 from agents.registry import AgentRegistry
 from config.model import AgentOverride
+from config.schema import ConfigValidationError, validate_config
 from tools.manager import GenericAppAgent
 
 
@@ -282,6 +283,53 @@ def test_get_default_is_pro_when_registered(builtin_registry: AgentRegistry):
     assert builtin_registry.get_default().id == "pro"
 
 
+def test_configured_default_disabled_fails_closed(builtin_registry: AgentRegistry):
+    builtin_registry.apply_overrides({"base": AgentOverride(enabled=False)})
+    builtin_registry.set_default("BASE")
+
+    with pytest.raises(AgentNotFoundError):
+        builtin_registry.get_default()
+    with pytest.raises(AgentNotFoundError):
+        builtin_registry.resolve(None)
+
+
+def test_toml_disabled_configured_default_fails_closed(
+    builtin_registry: AgentRegistry, tmp_path
+):
+    from config.loader import ConfigLoader
+
+    config_path = tmp_path / "alice.toml"
+    config_path.write_text(
+        'default_agent = "base"\n[agents.base]\nenabled = false\n',
+        encoding="utf-8",
+    )
+    config = ConfigLoader().load(config_path)
+    builtin_registry.apply_overrides(config.agents)
+    builtin_registry.set_default(config.default_agent)
+
+    with pytest.raises(AgentNotFoundError):
+        builtin_registry.resolve(None)
+
+
+def test_implicit_default_skips_disabled_pro():
+    registry = AgentRegistry()
+    registry.register(SimpleAgent("pro", "Pro"))
+    registry.register(SimpleAgent("solo", "Solo"))
+    registry.apply_overrides({"pro": AgentOverride(enabled=False)})
+
+    assert registry.get_default().id == "solo"
+    assert registry.resolve(None).id == "solo"
+
+
+def test_implicit_default_fails_when_every_agent_is_disabled():
+    registry = AgentRegistry()
+    registry.register(SimpleAgent("pro", "Pro"))
+    registry.apply_overrides({"pro": AgentOverride(enabled=False)})
+
+    with pytest.raises(RuntimeError, match="нет доступных агентов"):
+        registry.get_default()
+
+
 def test_get_default_falls_back_to_first_agent():
     registry = AgentRegistry()
     registry.register(SimpleAgent("solo", "Соло"))
@@ -294,6 +342,46 @@ def test_get_default_on_empty_registry_raises():
 
     with pytest.raises(RuntimeError):
         registry.get_default()
+
+
+def test_enabled_false_is_not_an_empty_override():
+    """enabled=false must survive schema merge and remain a real override."""
+    assert AgentOverride(enabled=False).is_empty() is False
+    assert AgentOverride(enabled=True).is_empty() is False
+    assert AgentOverride().is_empty() is True
+
+    # A second declaration must not silently replace an enabled-only first
+    # declaration as though it were an empty table.
+    with pytest.raises(ConfigValidationError):
+        validate_config({
+            "agents": {
+                "pro": {"enabled": False},
+                "overrides": {"pro": {}},
+            }
+        })
+
+
+def test_explicit_mapping_does_not_reenable_disabled_agent():
+    registry = AgentRegistry()
+    registry.auto_discover()
+    registry.apply_overrides({"base": AgentOverride(enabled=False)})
+    registry.set_mapping({"preferred": "base", "gpt": "base"})
+
+    # Neither the explicit mapping nor its published autocomplete alias may
+    # bypass the disabled state.
+    assert "base" in registry.known_ids()
+    assert registry.resolve("pro").id == "pro"
+    # The mapping target exists, so it is not an absent-target diagnostic;
+    # enabled=false still prevents resolving it through that mapping.
+    assert registry.unresolved_mappings() == {}
+    assert "preferred" not in registry.all_aliases()
+    assert "gpt" not in registry.all_aliases()
+    with pytest.raises(AgentNotFoundError):
+        registry.resolve("preferred")
+    with pytest.raises(AgentNotFoundError):
+        registry.resolve("gpt")
+    with pytest.raises(AgentNotFoundError):
+        registry.resolve("base")
 
 
 # ---------------------------------------------------------------------------

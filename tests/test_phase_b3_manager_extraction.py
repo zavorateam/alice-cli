@@ -1,6 +1,8 @@
 """Phase B3+: GenericAppAgent, AliceAgentManager, AliceMcpServer в tools/manager.py."""
 from pathlib import Path
 
+from tests.fresh_import_support import assert_fresh_import
+
 
 def test_classes_physically_in_manager():
     mgr = Path("tools/manager.py").read_text()
@@ -75,11 +77,13 @@ def test_agent_manager_uses_transport_types():
 
 
 def test_fresh_import_no_exceptions():
-    import importlib, sys
-    for m in list(sys.modules):
-        if m == "alice_server" or m.startswith(("tools.", "tools")):
-            sys.modules.pop(m, None)
-    import alice_server
-    import tools.manager
-    import tools.transport
-    assert alice_server.AliceAgentManager is tools.manager.AliceAgentManager
+    assert_fresh_import(
+        """
+import alice_server
+import tools.manager
+import tools.transport
+assert alice_server.AliceAgentManager is tools.manager.AliceAgentManager
+assert alice_server.AliceMcpServer is tools.manager.AliceMcpServer
+assert alice_server.AliceWsEngine is tools.transport.AliceWsEngine
+"""
+    )

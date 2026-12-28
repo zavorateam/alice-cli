@@ -9,7 +9,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agents.base import AliceTurnResponse
-from tools.gateway import ModelCatalog, attach_openai_routes
+from tools.gateway import ModelCatalog, _principal_session_id, attach_openai_routes
+
+
+def _session_key(session_id):
+    return _principal_session_id("local-loopback", session_id)
 
 RUNTIME_1 = ("Current runtime context. Snapshot 1.\n"
              "Current working directory: /Users/u/project")
@@ -86,7 +90,7 @@ def test_repeated_runtime_context_keeps_single_dialog():
     for i in range(3):
         r = _post(client, RUNTIME_1, time_text=f"time-{i}")
         assert r.status_code == 200, r.text[:500]
-    session = registry.sessions["dsh-session-1"]
+    session = registry.sessions[_session_key("dsh-session-1")]
     assert session.sent == 3
     assert session.closed == 0, "одинаковый runtime-context не должен рвать диалог"
     assert session.dialog_id == "dialog-stable-1"
@@ -103,7 +107,7 @@ def test_changed_runtime_context_resets_dialog():
     client, registry = _client()
     assert _post(client, RUNTIME_1).status_code == 200
     assert _post(client, RUNTIME_1).status_code == 200
-    session = registry.sessions["dsh-session-1"]
+    session = registry.sessions[_session_key("dsh-session-1")]
     assert session.closed == 0 and session.sent == 2
 
     r = _post(client, RUNTIME_2)
@@ -124,9 +128,11 @@ def test_new_session_header_isolated_from_previous():
               "messages": [{"role": "user", "content": "другая задача"}]},
     )
     assert r.status_code == 200
-    assert set(registry.sessions) == {"dsh-session-1", "dsh-session-2"}
-    assert registry.sessions["dsh-session-2"].dialog_id == "dialog-stable-1"
-    assert registry.sessions["dsh-session-1"].dialog_id == "dialog-stable-1"
+    assert set(registry.sessions) == {
+        _session_key("dsh-session-1"), _session_key("dsh-session-2")
+    }
+    assert registry.sessions[_session_key("dsh-session-2")].dialog_id == "dialog-stable-1"
+    assert registry.sessions[_session_key("dsh-session-1")].dialog_id == "dialog-stable-1"
 
 def test_persistent_session_sends_only_new_tail():
     """Клиент шлёт всю историю; в существующий Alice-диалог — только хвост.
@@ -152,7 +158,7 @@ def test_persistent_session_sends_only_new_tail():
                     json={"model": "alice-base", "messages": second})
     assert r.status_code == 200
 
-    session = registry.sessions["dsh-session-tail"]
+    session = registry.sessions[_session_key("dsh-session-tail")]
     assert session.closed == 0
     assert len(session.prompts) == 2
     # Первый prompt содержит всю историю, второй — только новый хвост.
@@ -170,7 +176,7 @@ def test_missing_runtime_context_does_not_reset_dialog():
     """
     client, registry = _client()
     assert _post(client, RUNTIME_1).status_code == 200
-    session = registry.sessions["dsh-session-1"]
+    session = registry.sessions[_session_key("dsh-session-1")]
     assert session.closed == 0
 
     # Сообщение без runtime-context: диалог должен остаться.

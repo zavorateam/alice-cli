@@ -40,6 +40,7 @@ if TYPE_CHECKING:  # pragma: no cover - только для аннотаций
     from config.model import ConfigModel
 
 logger = logging.getLogger("alice_manager")
+MCP_STDIO_MAX_LINE_BYTES = 64 * 1024
 
 
 __all__ = [
@@ -81,66 +82,89 @@ class AliceAgentManager:
         self.dialog_prev_req_ids: Dict[str, Optional[str]] = {}
         self.known_dialogs: Set[str] = set()
         self.ephemeral_dialogs: Set[str] = set()
+        self._shutdown_lock = asyncio.Lock()
+        self._shutdown_disconnected = False
+        self._shutdown_cleanup_complete = False
 
     async def initialize(self, initial_dialog_id: Optional[str] = None):
         try:
-            ensure_agents_registered()
-        except Exception as e:
-            logger.warning(f"ensure_agents_registered: {e}")
+            try:
+                ensure_agents_registered()
+            except Exception as e:
+                logger.warning(f"ensure_agents_registered: {e}")
 
-        if registry.get_default() is None or not registry.known_ids():
-            raise RuntimeError("Реестр агентов пуст — нечего использовать.")
+            if not registry.known_ids():
+                raise RuntimeError("Реестр агентов пуст — нечего использовать.")
 
-        # default_agent из конфигурации (§6) — единственный источник значения.
-        if self.config is not None:
-            registry.set_default(self.config.default_agent)
+            # Выбор default откладывается до refresh_discovered_apps(): только там
+            # применяются enabled overrides из ConfigModel. Ранний get_default()
+            # мог выбрать Base до применения enabled=false и оставить active_agent_id
+            # у отключённого профиля на весь срок менеджера.
+            registry.set_default(self.config.default_agent if self.config is not None else None)
+
+            if "expert" not in registry.known_ids():
+                try:
+                    registry.register(ExpertAgent())
+                    logger.info("Registered ExpertAgent (preset=agents_RnServiceAliceExpert)")
+                except Exception as e:
+                    logger.warning(f"ExpertAgent registration: {e}")
+
+            await self.refresh_discovered_apps()
+
+            # Явный default проверяется по уже применённому состоянию реестра.
+            # Отключённый/отсутствующий профиль завершает startup ошибкой до
+            # подключения транспорта; молчаливый переход на другой профиль опасен.
             self.active_agent_id = registry.get_default().id
 
-        if "expert" not in registry.known_ids():
+            experts = [a for a in registry.list_all() if a.id == "expert"]
+            for e in experts:
+                logger.info(f"agent 'expert' -> {e.__class__.__name__} preset={e.preset!r} mode={e.mode!r}")
+
+            await self.ws.connect()
+            _, recent_dialogs, _ = await self.rpc.list_dialogs(limit=5)
+            for d in recent_dialogs:
+                did = d.get("dialog", {}).get("dialog_id")
+                if did:
+                    self.known_dialogs.add(did)
+                    if not self.active_dialog_id:
+                        self.active_dialog_id = did
+
+            if initial_dialog_id:
+                self.active_dialog_id = initial_dialog_id
+                self.known_dialogs.add(initial_dialog_id)
+                try:
+                    async with aiohttp.ClientSession(headers=self.creds.build_rpc_headers()) as session:
+                        async with session.post(
+                            f"{RPC_BASE_URL}/dialog/read_dialog",
+                            json={"dialog_id": initial_dialog_id, "ts_max_ms": 9007199254740991, "limit": 20}
+                        ) as resp:
+                            if resp.status == 200:
+                                data = await resp.json()
+                                msgs = data.get("messages", [])
+                                if msgs:
+                                    self.dialog_prev_req_ids[initial_dialog_id] = msgs[-1].get("request_id")
+                                    logger.info(f"Подтянут prev_req_id для {initial_dialog_id}: {msgs[-1].get('request_id')}")
+                except Exception as e:
+                    logger.warning(f"Не удалось получить prev_req_id: {e}")
+
+            if not self.active_dialog_id:
+                self.active_dialog_id = uuid7()
+                self.known_dialogs.add(self.active_dialog_id)
+
+            await self.ws.update_subscriptions(self.active_dialog_id, self.known_dialogs)
+        except BaseException:
+            # Initialization may have opened a socket before a later startup
+            # step failed. Cleanup must never replace the original exception.
             try:
-                registry.register(ExpertAgent())
-                logger.info("Registered ExpertAgent (preset=agents_RnServiceAliceExpert)")
-            except Exception as e:
-                logger.warning(f"ExpertAgent registration: {e}")
-
-        await self.refresh_discovered_apps()
-
-        experts = [a for a in registry.list_all() if a.id == "expert"]
-        for e in experts:
-            logger.info(f"agent 'expert' -> {e.__class__.__name__} preset={e.preset!r} mode={e.mode!r}")
-
-        await self.ws.connect()
-        _, recent_dialogs, _ = await self.rpc.list_dialogs(limit=5)
-        for d in recent_dialogs:
-            did = d.get("dialog", {}).get("dialog_id")
-            if did:
-                self.known_dialogs.add(did)
-                if not self.active_dialog_id:
-                    self.active_dialog_id = did
-
-        if initial_dialog_id:
-            self.active_dialog_id = initial_dialog_id
-            self.known_dialogs.add(initial_dialog_id)
-            try:
-                async with aiohttp.ClientSession(headers=self.creds.build_rpc_headers()) as session:
-                    async with session.post(
-                        f"{RPC_BASE_URL}/dialog/read_dialog",
-                        json={"dialog_id": initial_dialog_id, "ts_max_ms": 9007199254740991, "limit": 20}
-                    ) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            msgs = data.get("messages", [])
-                            if msgs:
-                                self.dialog_prev_req_ids[initial_dialog_id] = msgs[-1].get("request_id")
-                                logger.info(f"Подтянут prev_req_id для {initial_dialog_id}: {msgs[-1].get('request_id')}")
-            except Exception as e:
-                logger.warning(f"Не удалось получить prev_req_id: {e}")
-
-        if not self.active_dialog_id:
-            self.active_dialog_id = uuid7()
-            self.known_dialogs.add(self.active_dialog_id)
-
-        await self.ws.update_subscriptions(self.active_dialog_id, self.known_dialogs)
+                await self.ws.disconnect()
+                self._shutdown_disconnected = True
+            except BaseException as exc:
+                logger.warning(
+                    "WebSocket disconnect failed after manager initialization failure "
+                    "(error_type=%s)",
+                    type(exc).__name__,
+                )
+            raise
 
     async def refresh_discovered_apps(self) -> int:
         """Обновить runtime-слой реестра приложениями из RPC (§4, §7).
@@ -196,10 +220,25 @@ class AliceAgentManager:
     async def cleanup_ephemeral_dialogs(self):
         if not self.ephemeral_dialogs:
             return
+        first_error = None
         for did in list(self.ephemeral_dialogs):
-            await self.rpc.delete_dialog(did)
+            try:
+                await self.rpc.delete_dialog(did)
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+                else:
+                    logger.warning(
+                        "Additional ephemeral dialog delete failed "
+                        "(dialog_id=%s, error_type=%s)",
+                        did,
+                        type(exc).__name__,
+                    )
+                continue
             self.known_dialogs.discard(did)
             self.ephemeral_dialogs.discard(did)
+        if first_error is not None:
+            raise first_error
 
     async def send_message(
         self, text: str, agent_id: Optional[str] = None, dialog_id: Optional[str] = None,
@@ -227,8 +266,33 @@ class AliceAgentManager:
             self.dialog_prev_req_ids[target_dialog_id] = last_turn.request_id
 
     async def shutdown(self):
-        await self.cleanup_ephemeral_dialogs()
-        await self.ws.disconnect()
+        async with self._shutdown_lock:
+            cleanup_error = None
+            if not self._shutdown_cleanup_complete:
+                try:
+                    await self.cleanup_ephemeral_dialogs()
+                    self._shutdown_cleanup_complete = True
+                except BaseException as exc:
+                    cleanup_error = exc
+
+            disconnect_error = None
+            if not self._shutdown_disconnected:
+                try:
+                    await self.ws.disconnect()
+                    self._shutdown_disconnected = True
+                except BaseException as exc:
+                    disconnect_error = exc
+
+            if cleanup_error is not None:
+                if disconnect_error is not None:
+                    logger.warning(
+                        "WebSocket disconnect also failed during manager shutdown "
+                        "(error_type=%s)",
+                        type(disconnect_error).__name__,
+                    )
+                raise cleanup_error
+            if disconnect_error is not None:
+                raise disconnect_error
 
     async def _on_dialog_closed(self, dialog_id: str) -> None:
         """Согласованная очистка структур manager при закрытии диалога.
@@ -557,17 +621,18 @@ class AliceMcpServer:
         self._managers_cache: Dict[str, AliceAgentManager] = {}
         self._last_used: Dict[str, float] = {}
         self._lock = asyncio.Lock()
+        self._shutting_down = False
         self._ttl = self.DEFAULT_TTL if ttl_seconds is None else ttl_seconds
         self._max = max_managers
 
     async def _close_one_locked(self, auth: str):
-        mgr = self._managers_cache.pop(auth, None)
-        self._last_used.pop(auth, None)
+        mgr = self._managers_cache.get(auth)
         if mgr is not None:
-            try:
-                await mgr.shutdown()
-            except Exception:
-                pass
+            await mgr.shutdown()
+            # Keep failed shutdowns cached (and timestamped) so a later
+            # eviction/shutdown pass can retry unfinished cleanup.
+            self._managers_cache.pop(auth, None)
+        self._last_used.pop(auth, None)
 
     async def _evict_ttl_locked(self):
         import time as _time
@@ -590,13 +655,26 @@ class AliceMcpServer:
 
     async def _shutdown_all(self):
         async with self._lock:
+            self._shutting_down = True
+            first_error = None
             for a in list(self._managers_cache.keys()):
-                await self._close_one_locked(a)
+                try:
+                    await self._close_one_locked(a)
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
 
     def _tool_index(self) -> Dict[str, str]:
         """Читаемый суффикс инструмента → agent.id. Коллизии разрешаются хешем."""
         index: Dict[str, str] = {}
         for agent in registry.list_all():
+            # list_all() intentionally includes disabled records for inventory
+            # and diagnostics; MCP must expose only identifiers resolve() can
+            # actually execute.
+            if not registry._is_enabled(agent):
+                continue
             base = _agent_tool_suffix(agent)
             name = base
             if name in index and index[name] != agent.id:
@@ -676,6 +754,8 @@ class AliceMcpServer:
         import time as _time
         if auth_param:
             async with self._lock:
+                if self._shutting_down:
+                    return None, "MCP server is shutting down."
                 await self._evict_ttl_locked()
                 cached = self._managers_cache.get(auth_param)
                 if cached is not None:
@@ -685,22 +765,52 @@ class AliceMcpServer:
             creds = resolve_auth_source(auth_param)
             if not creds:
                 return None, "Не удалось распарсить переданный auth-параметр"
-            ok, msg = await verify_credentials(creds)
+            ok, _msg = await verify_credentials(creds)
             if not ok:
-                return None, f"Ошибка авторизации: {msg}"
+                error_id = _uuid.uuid4().hex[:12]
+                logger.warning("MCP auth verification failed error_id=%s", error_id)
+                return None, f"Ошибка авторизации; код ошибки {error_id} указан в локальном журнале."
             mgr = AliceAgentManager(creds, verbose=False)
-            await mgr.initialize()
+            try:
+                await mgr.initialize()
+            except BaseException:
+                # initialize() owns its partial transport cleanup, but keep
+                # this boundary defensive for manager implementations/fakes
+                # and ensure a failed startup can never enter the cache.
+                try:
+                    await mgr.shutdown()
+                except BaseException as exc:
+                    logger.warning(
+                        "Manager shutdown failed after MCP initialization failure "
+                        "(error_type=%s)",
+                        type(exc).__name__,
+                    )
+                raise
             async with self._lock:
+                if self._shutting_down:
+                    await mgr.shutdown()
+                    return None, "MCP server is shutting down."
                 # Повторная проверка: пока initialize шёл, могли положить тот же auth
                 existing = self._managers_cache.get(auth_param)
                 if existing is not None:
-                    try:
-                        await mgr.shutdown()
-                    except Exception:
-                        pass
+                    await mgr.shutdown()
                     self._last_used[auth_param] = _time.time()
                     return existing, None
-                await self._make_room_locked(incoming=1)
+                try:
+                    await self._make_room_locked(incoming=1)
+                except BaseException:
+                    # The newly initialized manager is still local until the
+                    # cache insertion below. If eviction fails, close it too.
+                    try:
+                        await mgr.shutdown()
+                    except BaseException as exc:
+                        logger.warning(
+                            "Manager shutdown failed after MCP cache eviction failure "
+                            "(auth_key_hash=%s, error_type=%s)",
+                            hashlib.sha256(auth_param.encode("utf-8")).hexdigest()[:12],
+                            type(exc).__name__,
+                        )
+                    raise
                 self._managers_cache[auth_param] = mgr
                 self._last_used[auth_param] = _time.time()
                 return mgr, None
@@ -737,14 +847,76 @@ class AliceMcpServer:
         """
         try:
             return await self._handle_tool_call_impl(tool_name, arguments)
-        except Exception as e:
-            logger.exception("tools/call %s failed", tool_name)
-            detail = str(e).strip() or type(e).__name__
+        except Exception as exc:
+            error_id = _uuid.uuid4().hex[:12]
+            logger.error(
+                "tools/call %s failed error_id=%s exception_type=%s",
+                tool_name, error_id, type(exc).__name__,
+            )
             return {"isError": True, "content": [
-                {"type": "text", "text": f"[Ошибка]: {type(e).__name__}: {detail}"},
+                {"type": "text", "text": (
+                    "[Ошибка]: не удалось выполнить инструмент; "
+                    f"код ошибки {error_id} указан в локальном журнале приложения."
+                )},
             ]}
 
     async def _handle_tool_call_impl(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        tool_definitions = self._get_tools_definition()
+        definitions_by_name = {
+            tool["name"]: tool for tool in tool_definitions
+            if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+        }
+        known_tools = set(definitions_by_name)
+        # Preserve the pre-readable-name MCP identifiers for registered agents.
+        # New tools remain registry-driven; arbitrary names never trigger auth.
+        legacy_agent_ids = {
+            agent.id for agent in registry.list_all()
+            if isinstance(agent.id, str) and agent.id and registry._is_enabled(agent)
+        }
+        known_tools.update(f"alice_ask_{agent_id}" for agent_id in legacy_agent_ids)
+        if not isinstance(tool_name, str) or tool_name not in known_tools:
+            return {"isError": True, "content": [{
+                "type": "text", "text": f"Неизвестный инструмент: {tool_name}",
+            }]}
+
+        # Validate the actual call against the schema advertised by tools/list
+        # before resolving credentials or creating an Alice manager. Legacy
+        # UUID-based names share the same schema as the registered alice_ask_*
+        # definitions; arbitrary suffixes are not accepted above.
+        if tool_name in definitions_by_name:
+            tool_definition = definitions_by_name[tool_name]
+        elif tool_name.startswith("alice_ask_") and tool_name[len("alice_ask_"):] in legacy_agent_ids:
+            tool_definition = next(
+                (item for item in tool_definitions
+                 if isinstance(item, dict) and str(item.get("name", "")).startswith("alice_ask_")),
+                None,
+            )
+        else:
+            tool_definition = None
+
+        if not isinstance(arguments, dict):
+            return {"isError": True, "content": [{
+                "type": "text", "text": "Некорректные аргументы инструмента: ожидается JSON object.",
+            }]}
+        input_schema = (tool_definition or {}).get("inputSchema")
+        if not isinstance(input_schema, dict):
+            logger.error("MCP tool %s has no valid inputSchema", tool_name)
+            return {"isError": True, "content": [{
+                "type": "text", "text": "Схема аргументов инструмента недоступна.",
+            }]}
+        try:
+            import jsonschema
+            jsonschema.validate(instance=arguments, schema=input_schema)
+        except jsonschema.ValidationError as exc:
+            return {"isError": True, "content": [{
+                "type": "text", "text": f"Некорректные аргументы инструмента: {exc.message}",
+            }]}
+        except jsonschema.SchemaError:
+            logger.exception("MCP tool %s has an invalid inputSchema", tool_name)
+            return {"isError": True, "content": [{
+                "type": "text", "text": "Схема аргументов инструмента некорректна.",
+            }]}
+
         mgr, err = await self._get_manager_for_call(arguments.get("auth"))
         if err or not mgr:
             return {"isError": True, "content": [{"type": "text", "text": f"[Ошибка]: {err}"}]}
@@ -764,7 +936,13 @@ class AliceMcpServer:
             if not final_turn:
                 return {"isError": True, "content": [{"type": "text", "text": "Нет ответа"}]}
             if final_turn.error:
-                return {"isError": True, "content": [{"type": "text", "text": f"Ошибка: {final_turn.error}"}]}
+                error_id = _uuid.uuid4().hex[:12]
+                logger.warning("MCP tool %s received Alice upstream error error_id=%s",
+                               tool_name, error_id)
+                return {"isError": True, "content": [{
+                    "type": "text",
+                    "text": f"Ошибка обработки запроса Алисы; код ошибки {error_id} указан в локальном журнале.",
+                }]}
             result_obj = {
                 "dialog_id": final_turn.dialog_id,
                 "text": final_turn.text,
@@ -782,7 +960,13 @@ class AliceMcpServer:
             async for turn in mgr.send_message(action_text, dialog_id=did, is_suggest=True):
                 final_turn = turn
             if not final_turn or final_turn.error:
-                return {"isError": True, "content": [{"type": "text", "text": final_turn.error if final_turn else "Ошибка"}]}
+                error_id = _uuid.uuid4().hex[:12]
+                logger.warning("MCP tool %s received Alice upstream error error_id=%s",
+                               tool_name, error_id)
+                return {"isError": True, "content": [{
+                    "type": "text",
+                    "text": f"Ошибка обработки запроса Алисы; код ошибки {error_id} указан в локальном журнале.",
+                }]}
             result_obj = {
                 "dialog_id": final_turn.dialog_id,
                 "text": final_turn.text,
@@ -795,7 +979,7 @@ class AliceMcpServer:
 
 
     async def run_stdio(self):
-        reader = asyncio.StreamReader()
+        reader = asyncio.StreamReader(limit=MCP_STDIO_MAX_LINE_BYTES)
         protocol = asyncio.StreamReaderProtocol(reader)
         await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, sys.stdin)
 
@@ -803,21 +987,110 @@ class AliceMcpServer:
             asyncio.streams.FlowControlMixin, sys.stdout
         )
         writer = asyncio.StreamWriter(writer_transport, writer_protocol, reader, asyncio.get_running_loop())
+        initialized = False
 
         try:
             while True:
-                line = await reader.readline()
+                try:
+                    line = await reader.readline()
+                except ValueError:
+                    logger.error(
+                        "MCP stdio input record exceeds the %d-byte line limit; closing server",
+                        MCP_STDIO_MAX_LINE_BYTES,
+                    )
+                    break
                 if not line:
                     break
-                line_str = line.decode("utf-8").strip()
+                try:
+                    line_str = line.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    res = {"jsonrpc": "2.0", "id": None,
+                           "error": {"code": -32700, "message": "Parse error"}}
+                    writer.write((json.dumps(res) + "\n").encode("utf-8"))
+                    await writer.drain()
+                    continue
                 if not line_str:
                     continue
+                req_id = None
                 try:
-                    req = json.loads(line_str)
+                    try:
+                        req = json.loads(line_str)
+                    except json.JSONDecodeError:
+                        # JSON-RPC parse error: the request id cannot be recovered.
+                        res = {"jsonrpc": "2.0", "id": None,
+                               "error": {"code": -32700, "message": "Parse error"}}
+                        writer.write((json.dumps(res) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        continue
+
+                    # Validate the JSON-RPC envelope before dispatch. In particular,
+                    # never turn malformed input into an internal error with id:null.
+                    if (
+                        not isinstance(req, dict)
+                        or req.get("jsonrpc") != "2.0"
+                        or not isinstance(req.get("method"), str)
+                        or not req["method"]
+                        or ("id" in req and (
+                            isinstance(req["id"], bool)
+                            or not isinstance(req["id"], (str, int))
+                        ))
+                    ):
+                        valid_id = (
+                            req.get("id") if isinstance(req, dict)
+                            and ("id" not in req or (
+                                not isinstance(req.get("id"), bool)
+                                and isinstance(req.get("id"), (str, int))
+                            )) else None
+                        )
+                        res = {"jsonrpc": "2.0", "id": valid_id,
+                               "error": {"code": -32600, "message": "Invalid Request"}}
+                        writer.write((json.dumps(res) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        continue
+
                     req_id = req.get("id")
-                    method = req.get("method")
+                    is_notification = "id" not in req
+                    method = req["method"]
                     params = req.get("params", {})
+                    if not isinstance(params, dict):
+                        if is_notification:
+                            continue
+                        res = {"jsonrpc": "2.0", "id": req_id,
+                               "error": {"code": -32602, "message": "Invalid params"}}
+                        writer.write((json.dumps(res) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        continue
+                    # Only MCP notification methods are accepted without an id.
+                    # In particular, never execute a tools/call notification: it
+                    # would perform a side effect with no correlatable response.
+                    if is_notification:
+                        continue
+                    if method.startswith("notifications/") and not is_notification:
+                        res = {"jsonrpc": "2.0", "id": req_id,
+                               "error": {"code": -32600, "message": "Invalid Request"}}
+                        writer.write((json.dumps(res) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        continue
                     if method == "initialize":
+                        if initialized:
+                            res = {"jsonrpc": "2.0", "id": req_id,
+                                   "error": {"code": -32600, "message": "Invalid Request"}}
+                            writer.write((json.dumps(res) + "\n").encode("utf-8"))
+                            await writer.drain()
+                            continue
+                        client_info = params.get("clientInfo")
+                        if (
+                            not isinstance(params.get("protocolVersion"), str)
+                            or not isinstance(params.get("capabilities"), dict)
+                            or not isinstance(client_info, dict)
+                            or not isinstance(client_info.get("name"), str)
+                            or not isinstance(client_info.get("version"), str)
+                        ):
+                            res = {"jsonrpc": "2.0", "id": req_id,
+                                   "error": {"code": -32602, "message": "Invalid params"}}
+                            writer.write((json.dumps(res) + "\n").encode("utf-8"))
+                            await writer.drain()
+                            continue
                         res = {"jsonrpc": "2.0", "id": req_id, "result": {
                             "protocolVersion": "2024-11-05",
                             "capabilities": {"tools": {}},
@@ -831,13 +1104,23 @@ class AliceMcpServer:
                                 "alice_click_action продолжает диалог выбором предложенного варианта."
                             ),
                         }}
+                        initialized = True
+                    elif not initialized:
+                        res = {"jsonrpc": "2.0", "id": req_id,
+                               "error": {"code": -32600, "message": "Invalid Request"}}
                     elif method == "notifications/initialized":
                         continue
                     elif method == "tools/list":
                         res = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self._get_tools_definition()}}
                     elif method == "tools/call":
-                        call_result = await self.handle_tool_call(params.get("name"), params.get("arguments", {}))
-                        res = {"jsonrpc": "2.0", "id": req_id, "result": call_result}
+                        name = params.get("name")
+                        arguments = params.get("arguments", {})
+                        if not isinstance(name, str) or not name or not isinstance(arguments, dict):
+                            res = {"jsonrpc": "2.0", "id": req_id,
+                                   "error": {"code": -32602, "message": "Invalid params"}}
+                        else:
+                            call_result = await self.handle_tool_call(name, arguments)
+                            res = {"jsonrpc": "2.0", "id": req_id, "result": call_result}
                     elif method == "ping":
                         res = {"jsonrpc": "2.0", "id": req_id, "result": {}}
                     else:
@@ -846,7 +1129,7 @@ class AliceMcpServer:
                     await writer.drain()
                 except Exception as e:
                     # Не утекаем трейсбек клиенту — только тип и безопасное сообщение
-                    err = {"jsonrpc": "2.0", "id": None,
+                    err = {"jsonrpc": "2.0", "id": req_id,
                            "error": {"code": -32603,
                                      "message": f"internal error: {type(e).__name__}"}}
                     try:
@@ -856,7 +1139,4 @@ class AliceMcpServer:
                         pass
         finally:
             # Закрыть все кэшированные менеджеры (WS + ephemeral dialogs)
-            try:
-                await self._shutdown_all()
-            except Exception:
-                pass
+            await self._shutdown_all()

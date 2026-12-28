@@ -2,7 +2,11 @@
 from pathlib import Path
 
 from expert_prompt import build_expert_contract
-from tools.gateway import _compact_tool_line, _inject_tool_instructions
+from tools.gateway import (
+    _compact_tool_line,
+    _expert_contract_only_prompt,
+    _inject_tool_instructions,
+)
 
 
 def _tool(name: str, description: str = "tool", props=None, required=None):
@@ -69,3 +73,41 @@ def test_compact_prompt_explains_required_vs_optional():
     assert "- bash(command)" in out
     assert "bash(command?)" not in out
     assert "description" in out
+
+
+def test_gateway_expert_handshake_includes_full_function_json_schema():
+    schema = {
+        "type": "object",
+        "properties": {
+            "mode": {"type": "string", "enum": ["fast", "safe"],
+                     "description": "Execution mode"},
+            "count": {"type": "integer", "minimum": 1, "maximum": 8},
+            "nested": {"type": "object", "properties": {
+                "enabled": {"type": "boolean"},
+            }},
+        },
+        "required": ["mode"],
+        "additionalProperties": False,
+    }
+    contract = _expert_contract_only_prompt([{
+        "type": "function", "function": {
+            "name": "configure", "description": "Configure operation",
+            "parameters": schema,
+        },
+    }])
+    for fragment in (
+        '"type":"string"', '"enum":["fast","safe"]',
+        '"description":"Execution mode"', '"minimum":1',
+        '"maximum":8', '"type":"boolean"',
+        '"additionalProperties":false',
+    ):
+        assert fragment in contract
+
+
+def test_internal_dsh_compact_prompt_does_not_expand_full_schemas():
+    tools = [_tool("compact", "Compact", {
+        "value": {"type": "string", "enum": ["a", "b"]},
+    }, ["value"])]
+    prompt = _inject_tool_instructions("task", tools, "auto")
+    assert "compact(value)" in prompt
+    assert "JSON Schema:" not in prompt

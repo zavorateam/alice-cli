@@ -120,6 +120,7 @@ def test_responses_stream_tool_call_cleans_markers():
         "tools": [{
             "type": "function",
             "name": "get_weather",
+            "strict": False,
             "parameters": {"type": "object",
                            "properties": {"city": {"type": "string"}}},
         }],
@@ -177,6 +178,7 @@ def test_responses_stream_marker_split_across_deltas():
         "tools": [{
             "type": "function",
             "name": "get_weather",
+            "strict": False,
             "parameters": {"type": "object",
                            "properties": {"city": {"type": "string"}}},
         }],
@@ -272,6 +274,7 @@ def test_responses_non_stream_output_order():
         "tools": [{
             "type": "function",
             "name": "get_weather",
+            "strict": False,
             "parameters": {"type": "object",
                            "properties": {"city": {"type": "string"}}},
         }],

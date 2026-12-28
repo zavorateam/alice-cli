@@ -204,6 +204,7 @@ def test_responses_non_stream_invalid_args_422():
         "model": "alice-base",
         "input": "w?",
         "tools": [{"type": "function", "name": "get_weather",
+                   "strict": False,
                    "parameters": SCHEMA}],
     })
     assert r.status_code == 422, r.text[:300]
@@ -235,6 +236,7 @@ def test_responses_stream_invalid_args_failed():
         "model": "alice-base",
         "input": "w?",
         "tools": [{"type": "function", "name": "get_weather",
+                   "strict": False,
                    "parameters": SCHEMA}],
         "stream": True,
     })

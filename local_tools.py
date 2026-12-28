@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger("local_tools")
 MAX_OUTPUT_BYTES = 8192
+MCP_STDIO_MAX_LINE_BYTES = 64 * 1024
 SHELL_META = [";", "|", "&", "`", "$(", ">", "<", "\n"]
 
 # --- security: env shell-процесса (audit H5) ---
@@ -145,8 +146,9 @@ class LocalTool:
 class ShellTool(LocalTool):
     """
     strict=True  → shell=False, exec, whitelist + запрет метасимволов.
-    strict=False → shell=True, пайпы разрешены, опасное блокируется blocklist'ом
-                   (первый токен каждой команды в цепочке ;|&&||).
+    strict=False → shell=True, shell syntax разрешён; blocklist проверяет первые
+                   токены команд, разделённых ;, |, &&, || и newline. Это
+                   удобный фильтр, не полноценный parser/security boundary.
     """
     name = "shell"
     description = "Выполнить shell-команду на машине пользователя. Возвращает stdout+stderr."
@@ -172,8 +174,126 @@ class ShellTool(LocalTool):
         self._forbidden_chars = SHELL_META
 
     @staticmethod
+    def _split_shell_commands(cmd: str) -> List[str]:
+        """Split shell command lists without treating quoted text/heredocs as code.
+
+        Newlines are shell command separators outside quotes. A simple splitlines()
+        would misclassify multiline quoted arguments and here-document contents.
+        This scanner tracks quoting/escapes and skips each here-document body.
+        """
+        parts: List[str] = []
+        current: List[str] = []
+        heredocs: List[Tuple[str, bool]] = []
+        quote: Optional[str] = None
+        escaped = False
+        i = 0
+
+        def heredoc_at(pos: int) -> Tuple[Optional[Tuple[str, bool]], int]:
+            j = pos + 2
+            strip_tabs = j < len(cmd) and cmd[j] == "-"
+            if strip_tabs:
+                j += 1
+            while j < len(cmd) and cmd[j] in " \t":
+                j += 1
+            start = j
+            delimiter_quote: Optional[str] = None
+            delimiter_escaped = False
+            while j < len(cmd):
+                char = cmd[j]
+                if delimiter_escaped:
+                    delimiter_escaped = False
+                elif char == "\\" and delimiter_quote != "'":
+                    delimiter_escaped = True
+                elif delimiter_quote:
+                    if char == delimiter_quote:
+                        delimiter_quote = None
+                elif char in ("'", '"'):
+                    delimiter_quote = char
+                elif char.isspace() or char in ";|&<>():":
+                    break
+                j += 1
+            raw = cmd[start:j]
+            if not raw or delimiter_quote:
+                return None, j
+            try:
+                words = shlex.split(raw)
+            except ValueError:
+                return None, j
+            return ((words[0], strip_tabs) if words else None), j
+
+        while i < len(cmd):
+            char = cmd[i]
+            if escaped:
+                current.append(char)
+                escaped = False
+                i += 1
+                continue
+            if quote:
+                current.append(char)
+                if char == "\\" and quote == '"':
+                    escaped = True
+                elif char == quote:
+                    quote = None
+                i += 1
+                continue
+            if char == "\\":
+                current.append(char)
+                escaped = True
+                i += 1
+                continue
+            if char in ("'", '"'):
+                quote = char
+                current.append(char)
+                i += 1
+                continue
+            if cmd.startswith("<<<", i):
+                current.append("<<<")
+                i += 3
+                continue
+            if cmd.startswith("<<", i):
+                heredoc, end = heredoc_at(i)
+                current.append(cmd[i:end])
+                if heredoc:
+                    heredocs.append(heredoc)
+                i = max(end, i + 2)
+                continue
+            if char in "\n;|" or cmd.startswith("&&", i) or cmd.startswith("||", i):
+                parts.append("".join(current))
+                current = []
+                if char == "\n":
+                    i += 1
+                    # Here-document bodies begin after the complete command line.
+                    for delimiter, strip_tabs in heredocs:
+                        while i < len(cmd):
+                            line_end = cmd.find("\n", i)
+                            if line_end < 0:
+                                line = cmd[i:]
+                                i = len(cmd)
+                            else:
+                                line = cmd[i:line_end]
+                                i = line_end + 1
+                            # CRLF is a single line ending; strip its CR before
+                            # matching the here-document delimiter.
+                            line = line.removesuffix("\r")
+                            compare = line.lstrip("\t") if strip_tabs else line
+                            if compare == delimiter:
+                                break
+                    heredocs = []
+                    continue
+                if cmd.startswith(("&&", "||"), i):
+                    i += 2
+                else:
+                    i += 1
+                continue
+            current.append(char)
+            i += 1
+
+        parts.append("".join(current))
+        return parts
+
+    @staticmethod
     def _extract_command_heads(cmd: str) -> List[str]:
-        parts = re.split(r"(?:;|\||&&|\|\|)", cmd)
+        parts = ShellTool._split_shell_commands(cmd)
         heads: List[str] = []
         for part in parts:
             part = part.strip()
@@ -250,45 +370,175 @@ class ShellTool(LocalTool):
         else:
             proc = await asyncio.create_subprocess_shell(cmd, **spawn_kwargs)
 
+        process_group_id = (
+            proc.pid if os.name == "posix" and isinstance(proc.pid, int) and proc.pid > 1
+            else None
+        )
+        if not hasattr(proc, "stdout") or not hasattr(proc, "stderr"):
+            # Compatibility for lightweight legacy test doubles. Real asyncio
+            # subprocesses always expose both PIPE-backed StreamReaders below.
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=self.timeout,
+                )
+            except asyncio.TimeoutError:
+                self._kill_process_group(proc, process_group_id)
+                await proc.wait()
+                return self._build_result(
+                    cmd, {"stdout": b"", "stderr": b""},
+                    {"stdout": 0, "stderr": 0}, proc.returncode, timeout=self.timeout,
+                )
+            except asyncio.CancelledError:
+                self._kill_process_group(proc, process_group_id)
+                raise
+            captured_stdout = stdout[:MAX_OUTPUT_BYTES]
+            captured_stderr = stderr[:max(0, MAX_OUTPUT_BYTES - len(captured_stdout))]
+            return self._build_result(
+                cmd,
+                {"stdout": captured_stdout, "stderr": captured_stderr},
+                {"stdout": len(stdout), "stderr": len(stderr)},
+                proc.returncode,
+            )
+
+        captured = {"stdout": bytearray(), "stderr": bytearray()}
+        totals = {"stdout": 0, "stderr": 0}
+        capture_state = {"bytes": 0}
+        stdout_task = asyncio.create_task(self._drain_bounded_stream(
+            proc.stdout, "stdout", captured, totals, capture_state,
+        ))
+        stderr_task = asyncio.create_task(self._drain_bounded_stream(
+            proc.stderr, "stderr", captured, totals, capture_state,
+        ))
+        wait_task = asyncio.create_task(proc.wait())
+        reader_tasks = (stdout_task, stderr_task)
+        all_tasks = (*reader_tasks, wait_task)
+        timed_out = False
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
+            _done, pending = await asyncio.wait(all_tasks, timeout=self.timeout)
+            if pending:
+                timed_out = True
+                raise asyncio.TimeoutError
+            await asyncio.gather(*all_tasks)
         except asyncio.TimeoutError:
-            self._kill_process_group(proc)
-            await proc.wait()
-            return ToolResult(False, "", f"Таймаут {self.timeout}s")
+            await asyncio.shield(self._abort_process_tree(
+                proc, process_group_id, wait_task, reader_tasks,
+            ))
         except asyncio.CancelledError:
-            self._kill_process_group(proc)
+            await asyncio.shield(self._abort_process_tree(
+                proc, process_group_id, wait_task, reader_tasks,
+            ))
+            raise
+        except BaseException:
+            await asyncio.shield(self._abort_process_tree(
+                proc, process_group_id, wait_task, reader_tasks,
+            ))
             raise
 
-        out = stdout.decode("utf-8", errors="replace")
-        err = stderr.decode("utf-8", errors="replace")
+        return self._build_result(
+            cmd, captured, totals, proc.returncode,
+            timeout=self.timeout if timed_out else None,
+        )
+
+    @staticmethod
+    def _build_result(cmd, captured, totals, returncode, timeout=None) -> ToolResult:
+        out = bytes(captured["stdout"]).decode("utf-8", errors="replace")
+        err = bytes(captured["stderr"]).decode("utf-8", errors="replace")
+        captured_bytes = len(captured["stdout"]) + len(captured["stderr"])
+        total_bytes = totals["stdout"] + totals["stderr"]
         combined = out + (f"\n[stderr]\n{err}" if err else "")
-        if len(combined) > MAX_OUTPUT_BYTES:
-            combined = combined[:MAX_OUTPUT_BYTES] + f"\n... [truncated, {len(combined)}B]"
+        if total_bytes > captured_bytes:
+            combined += (
+                f"\n... [truncated: captured {captured_bytes} of {total_bytes} bytes; "
+                f"stdout={totals['stdout']} bytes, stderr={totals['stderr']} bytes]"
+            )
         # Не считаем подавлением упоминание в кавычках/аргументах.
         cmd_for_detect = re.sub(r"'[^']*'|\"[^\"]*\"", "", cmd)
-        suppressed = (not err.strip()) and bool(
+        suppressed = (totals["stderr"] == 0) and bool(
             re.search(r"(?:2\s*>>?\s*|&>\s*)/dev/null", cmd_for_detect)
         )
         return ToolResult(
-            proc.returncode == 0, combined,
-            None if proc.returncode == 0 else f"exit {proc.returncode}",
-            stdout=out, stderr=err, exit_code=proc.returncode,
+            timeout is None and returncode == 0,
+            combined,
+            f"Таймаут {timeout}s" if timeout is not None else (
+                None if returncode == 0 else f"exit {returncode}"
+            ),
+            stdout=out, stderr=err, exit_code=returncode,
             stderr_suppressed=suppressed,
         )
 
     @staticmethod
-    def _kill_process_group(proc) -> None:
-        """SIGKILL всей группе процессов, иначе `sleep &`/`bash -c` переживут."""
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            return
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+    async def _drain_bounded_stream(stream, name, captured, totals, capture_state):
+        """Drain fully; the first bytes read across both pipes share one cap."""
+        while True:
+            chunk = await stream.read(4096)
+            if not chunk:
+                return
+            totals[name] += len(chunk)
+            remaining = MAX_OUTPUT_BYTES - capture_state["bytes"]
+            if remaining > 0:
+                kept = chunk[:remaining]
+                captured[name].extend(kept)
+                capture_state["bytes"] += len(kept)
+
+    @staticmethod
+    def _kill_process_group(proc, process_group_id: Optional[int] = None) -> None:
+        """Kill the isolated POSIX group; non-POSIX fallback owns only the leader."""
+        pgid = process_group_id
+        if pgid is None and os.name == "posix":
+            # Compatibility for direct helper callers; production captures the
+            # PID/PGID at spawn so this lookup is not needed after leader exit.
+            try:
+                pgid = os.getpgid(proc.pid)
+            except (ProcessLookupError, PermissionError, OSError):
+                pgid = None
+        if os.name == "posix" and isinstance(pgid, int) and pgid > 1 and pgid == proc.pid:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+                return
+            except ProcessLookupError:
+                pass
+            except (PermissionError, OSError):
+                logger.warning("Shell process-group kill failed: pgid=%s", pgid)
+        # asyncio's portable Windows Process API exposes only the direct
+        # process handle here, not a Job Object for descendant-tree termination.
         try:
             proc.kill()
         except (ProcessLookupError, OSError):
             pass
+
+    @staticmethod
+    def _close_process_pipes(proc) -> None:
+        """Close parent pipe transports if an escaped descendant keeps them open."""
+        transport = getattr(proc, "_transport", None)
+        get_pipe_transport = getattr(transport, "get_pipe_transport", None)
+        if not callable(get_pipe_transport):
+            return
+        for fd in (1, 2):
+            try:
+                pipe_transport = get_pipe_transport(fd)
+                if pipe_transport is not None:
+                    pipe_transport.close()
+            except (AttributeError, OSError):
+                pass
+
+    @classmethod
+    async def _abort_process_tree(cls, proc, process_group_id, wait_task, reader_tasks):
+        """Kill the owned group and bound all process/pipe cleanup waits."""
+        cls._kill_process_group(proc, process_group_id)
+        try:
+            await asyncio.wait_for(asyncio.shield(wait_task), timeout=1.0)
+        except (asyncio.TimeoutError, ProcessLookupError):
+            pass
+
+        _done, pending = await asyncio.wait(reader_tasks, timeout=0.5)
+        if pending:
+            cls._close_process_pipes(proc)
+            for task in pending:
+                task.cancel()
+        await asyncio.gather(*reader_tasks, return_exceptions=True)
+        if not wait_task.done():
+            wait_task.cancel()
+            await asyncio.gather(wait_task, return_exceptions=True)
 
 
 class ReadFileTool(LocalTool):
@@ -496,6 +746,8 @@ class WriteFileTool(LocalTool):
 
 
 class McpStdioClient:
+    PROTOCOL_VERSION = "2024-11-05"
+
     def __init__(self, name: str, command: List[str], env: Optional[Dict[str, str]] = None):
         self.name = name
         self.command = command
@@ -505,46 +757,105 @@ class McpStdioClient:
         self.env.update(env or {})
         self.proc: Optional[asyncio.subprocess.Process] = None
         self._req_id = 0
-        self._pending: Dict[int, asyncio.Future] = {}
+        self._pending: Dict[Any, asyncio.Future] = {}
         self._tasks: List[asyncio.Task] = []
         self.tools: List[Dict[str, Any]] = []
+        self._closed = False
+        # POSIX children are started as session leaders, so their PID is the
+        # private process-group ID. Keep that identity even after the leader
+        # exits: MCP servers may leave descendants behind.
+        self._process_group_id: Optional[int] = None
 
     async def start(self):
+        if self.proc is not None or self._closed:
+            raise RuntimeError("MCP client can only be started once")
+        spawn_options = {}
+        if os.name == "posix":
+            # A fresh session prevents signals from reaching the caller's
+            # process group and gives this client an isolated descendant tree.
+            spawn_options["start_new_session"] = True
         self.proc = await asyncio.create_subprocess_exec(
             *self.command,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, env=self.env,
+            limit=MCP_STDIO_MAX_LINE_BYTES,
+            **spawn_options,
         )
+        if os.name == "posix":
+            pid = self.proc.pid
+            # Never signal a process group that could be the caller's group
+            # (or a special/system group). start_new_session guarantees PGID=PID.
+            if isinstance(pid, int) and pid > 1:
+                self._process_group_id = pid
         self._tasks.append(asyncio.create_task(self._reader_loop()))
         self._tasks.append(asyncio.create_task(self._stderr_loop()))
-        await self._request("initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "alice-tools-bridge", "version": "1.2.0"},
-        })
-        await self._notify("notifications/initialized", {})
-        resp = await self._request("tools/list", {})
-        self.tools = resp.get("tools", [])
+        try:
+            init_result = await self._request("initialize", {
+                "protocolVersion": self.PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "alice-tools-bridge", "version": "1.2.0"},
+            })
+            negotiated = init_result.get("protocolVersion") if isinstance(init_result, dict) else None
+            if negotiated != self.PROTOCOL_VERSION:
+                raise RuntimeError(
+                    f"MCP server negotiated unsupported protocol version: {negotiated!r}"
+                )
+            await self._notify("notifications/initialized", {})
+            resp = await self._request("tools/list", {})
+            tools = resp.get("tools") if isinstance(resp, dict) else None
+            if not isinstance(tools, list):
+                raise RuntimeError("MCP server returned invalid tools/list result")
+            self.tools = tools
+        except BaseException:
+            await asyncio.shield(self.close())
+            raise
 
     async def _reader_loop(self):
         assert self.proc and self.proc.stdout
-        while True:
-            line = await self.proc.stdout.readline()
-            if not line:
-                break
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            rid = msg.get("id")
-            if rid is not None and rid in self._pending:
-                fut = self._pending.pop(rid)
-                if fut.done():
+        try:
+            while True:
+                line = await self.proc.stdout.readline()
+                if not line:
+                    break
+                try:
+                    msg = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     continue
-                if "error" in msg:
-                    fut.set_exception(RuntimeError(str(msg["error"])))
-                else:
-                    fut.set_result(msg.get("result", {}))
+                if not isinstance(msg, dict):
+                    continue
+                # Validate the JSON-RPC response envelope before using its ID
+                # as a dictionary key. In particular, list/dict IDs are
+                # unhashable, while bool/float compare equal to integer IDs in
+                # Python and could otherwise resolve the wrong request.
+                if msg.get("jsonrpc") != "2.0" or "id" not in msg:
+                    continue
+                rid = msg["id"]
+                if type(rid) not in (int, str):
+                    continue
+                if "method" in msg:
+                    continue
+                has_result = "result" in msg
+                has_error = "error" in msg
+                if has_result == has_error:
+                    continue
+                if has_error and (
+                    not isinstance(msg["error"], dict)
+                    or type(msg["error"].get("code")) is not int
+                    or not isinstance(msg["error"].get("message"), str)
+                ):
+                    continue
+                fut = self._pending.pop(rid, None)
+                if fut is not None:
+                    if fut.done():
+                        continue
+                    if has_error:
+                        fut.set_exception(RuntimeError(str(msg["error"])))
+                    else:
+                        fut.set_result(msg["result"])
+        finally:
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(RuntimeError("MCP server closed stdout"))
 
     async def _stderr_loop(self):
         assert self.proc and self.proc.stderr
@@ -559,12 +870,15 @@ class McpStdioClient:
         rid = self._req_id
         fut = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
-        assert self.proc and self.proc.stdin
-        self.proc.stdin.write((json.dumps(
-            {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
-        ) + "\n").encode())
-        await self.proc.stdin.drain()
-        return await asyncio.wait_for(fut, timeout=30.0)
+        try:
+            assert self.proc and self.proc.stdin
+            self.proc.stdin.write((json.dumps(
+                {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+            ) + "\n").encode())
+            await self.proc.stdin.drain()
+            return await asyncio.wait_for(fut, timeout=30.0)
+        finally:
+            self._pending.pop(rid, None)
 
     async def _notify(self, method: str, params: Dict):
         assert self.proc and self.proc.stdin
@@ -577,14 +891,102 @@ class McpStdioClient:
         return await self._request("tools/call", {"name": name, "arguments": args})
 
     async def close(self):
-        for t in self._tasks:
-            t.cancel()
-        if self.proc and self.proc.returncode is None:
+        if self._closed:
+            return
+        self._closed = True
+        proc = self.proc
+        if proc and proc.stdin and not proc.stdin.is_closing():
             try:
-                self.proc.terminate()
-                await asyncio.wait_for(self.proc.wait(), timeout=2.0)
+                proc.stdin.close()
+                await proc.stdin.wait_closed()
             except Exception:
-                self.proc.kill()
+                pass
+        if proc:
+            # stdin EOF is the graceful MCP shutdown signal. Give the server
+            # a short opportunity to exit before terminating its process tree.
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=0.25)
+            except (asyncio.TimeoutError, ProcessLookupError):
+                pass
+
+            pgid = self._process_group_id
+            if pgid is not None:
+                # Do not gate this on proc.returncode: the group can outlive
+                # its leader. PGID is the PID assigned to our isolated session.
+                self._signal_process_group(pgid, signal.SIGTERM)
+                if not await self._wait_for_process_group_exit(pgid, timeout=0.5):
+                    self._signal_process_group(pgid, signal.SIGKILL)
+                    await self._wait_for_process_group_exit(pgid, timeout=0.5)
+                self._process_group_id = None
+            elif proc.returncode is None:
+                # Windows has no portable asyncio process-group equivalent.
+                # This fallback owns only the direct process handle; descendants
+                # may survive and must be contained by a Windows Job Object or
+                # an external supervisor if tree-wide cleanup is required.
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+                except (asyncio.TimeoutError, ProcessLookupError):
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except (asyncio.TimeoutError, ProcessLookupError):
+                pass
+        if self._tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*self._tasks, return_exceptions=True), timeout=1.0)
+            except asyncio.TimeoutError:
+                for task in self._tasks:
+                    task.cancel()
+                await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(RuntimeError("MCP client closed"))
+        self._pending.clear()
+
+    @staticmethod
+    def _signal_process_group(pgid: int, sig: int) -> bool:
+        """Signal only a validated, isolated POSIX process group.
+
+        ProcessLookupError is an expected race: the leader or the entire group
+        may have exited between the previous wait/probe and this syscall.
+        """
+        if os.name != "posix" or pgid <= 1:
+            return False
+        try:
+            os.killpg(pgid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            logger.warning("MCP process-group signal denied: pgid=%s signal=%s", pgid, sig)
+            return False
+
+    @staticmethod
+    async def _wait_for_process_group_exit(pgid: int, timeout: float) -> bool:
+        """Return true when the isolated process group no longer exists."""
+        if os.name != "posix" or pgid <= 1:
+            return True
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                # It exists, but this process cannot inspect/signal it.
+                return False
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.025)
 
 
 class McpProxyTool(LocalTool):
@@ -799,8 +1201,8 @@ class DownloadAttachmentTool(LocalTool):
     на диск пользователя. В отличие от blind-scan — только по явному
     вызову агента: {"tool": "download_attachment", "args": {...}}.
 
-    Регистрируется ExpertBridge с downloader'ом, привязанным к _download()
-    (уже умеет RPC-headers + Playwright fallback для gproxy).
+    Регистрируется ExpertBridge с downloader'ом, привязанным к _download().
+    Загрузчик использует HTTPS с проверкой адресов и закреплённым DNS resolver.
     """
     name = "download_attachment"
     description = (
@@ -850,7 +1252,7 @@ class DownloadAttachmentTool(LocalTool):
             return ToolResult(False, "", f"download error: {e}")
 
         if not path:
-            return ToolResult(False, "", "Не удалось скачать (HTTP + Playwright оба вернули None)")
+            return ToolResult(False, "", "Не удалось скачать файл через защищённый HTTPS downloader")
 
         size = 0
         try:

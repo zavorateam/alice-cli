@@ -132,6 +132,95 @@ def test_initialize_returns_server_info(mcp_proc):
     assert "tools" in resp["result"]["capabilities"]
 
 
+def test_oversized_stdio_record_terminates_server_without_unbounded_read(mcp_proc):
+    from tools.manager import MCP_STDIO_MAX_LINE_BYTES
+
+    mcp_proc.stdin.write("x" * (MCP_STDIO_MAX_LINE_BYTES + 1) + "\n")
+    mcp_proc.stdin.flush()
+    assert mcp_proc.wait(timeout=5) == 0
+
+
+def test_initialize_accepts_valid_client_metadata_extensions(mcp_proc):
+    resp = _send(mcp_proc, "initialize", {
+        "protocolVersion": "2024-11-05",
+        "capabilities": {"experimental": {"sampling": {}}},
+        "clientInfo": {"name": "Alice Desktop", "version": "1.2.3", "title": "Alice"},
+        "_meta": {"trace": "opaque"},
+    })
+    assert resp.get("result", {}).get("protocolVersion") == "2024-11-05", resp
+
+
+def test_initialize_negotiates_the_only_supported_protocol_version(mcp_proc):
+    resp = _send(mcp_proc, "initialize", {
+        "protocolVersion": "2025-03-26", "capabilities": {},
+        "clientInfo": {"name": "test-client", "version": "1"},
+    })
+    assert resp.get("result", {}).get("protocolVersion") == "2024-11-05", resp
+
+
+def test_initialize_cannot_be_repeated(mcp_proc):
+    _init(mcp_proc)
+    resp = _init(mcp_proc, req_id=2)
+    assert resp.get("error", {}).get("code") == -32600, resp
+
+
+@pytest.mark.parametrize("params", [
+    {},
+    {"protocolVersion": "2024-11-05", "capabilities": {}},
+    {"protocolVersion": "2024-11-05", "clientInfo": {"name": "x", "version": "1"}},
+    {"protocolVersion": 20241105, "capabilities": {}, "clientInfo": {"name": "x", "version": "1"}},
+    {"protocolVersion": "2024-11-05", "capabilities": [], "clientInfo": {"name": "x", "version": "1"}},
+    {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "x"}},
+])
+def test_initialize_rejects_missing_or_malformed_required_params(mcp_proc, params):
+    resp = _send(mcp_proc, "initialize", params)
+    assert resp.get("error", {}).get("code") == -32602, resp
+    assert _send(mcp_proc, "initialize", {
+        "protocolVersion": "2024-11-05", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "1"},
+    }, req_id=2).get("result", {}).get("protocolVersion") == "2024-11-05"
+
+
+@pytest.mark.parametrize("bad_id", [None, True, False, 1.5])
+def test_jsonrpc_rejects_non_string_integer_ids_and_recovers(mcp_proc, bad_id):
+    _init(mcp_proc)
+    response, _raw = _send_raw(mcp_proc, {
+        "jsonrpc": "2.0", "id": bad_id, "method": "ping",
+    })
+    assert response.get("id") is None, response
+    assert response.get("error", {}).get("code") == -32600, response
+    assert _send(mcp_proc, "ping", req_id=2).get("result") == {}
+
+
+def test_jsonrpc_accepts_string_and_integer_ids(mcp_proc):
+    _init(mcp_proc)
+    assert _send(mcp_proc, "ping", req_id="alice-client-1").get("result") == {}
+    assert _send(mcp_proc, "ping", req_id=2).get("result") == {}
+
+
+@pytest.mark.parametrize("method,params", [
+    ("ping", {}),
+    ("tools/list", {}),
+    ("tools/call", {"name": "alice_ask_pro", "arguments": {"message": "no"}}),
+])
+def test_requests_before_initialize_are_invalid(mcp_proc, method, params):
+    response = _send(mcp_proc, method, params)
+    assert response.get("error", {}).get("code") == -32600, response
+    assert _init(mcp_proc, req_id=2).get("result", {}).get("protocolVersion") == "2024-11-05"
+
+
+def test_invalid_utf8_line_returns_parse_error_and_server_recovers(mcp_proc):
+    mcp_proc.stdin.buffer.write(b"{\xff}\n")
+    mcp_proc.stdin.flush()
+    response = json.loads(_readline(mcp_proc))
+    assert response == {
+        "jsonrpc": "2.0", "id": None,
+        "error": {"code": -32700, "message": "Parse error"},
+    }
+    assert _init(mcp_proc, req_id=2).get("result", {}).get("protocolVersion") == "2024-11-05"
+    assert _send(mcp_proc, "ping", req_id=3).get("result") == {}
+
+
 def test_ping(mcp_proc):
     _init(mcp_proc)
     resp = _send(mcp_proc, "ping", req_id=2)
@@ -259,6 +348,56 @@ def test_notifications_initialized_has_no_response(mcp_proc):
     assert pong.get("result") == {}
     ready, _, _ = select.select([mcp_proc.stdout], [], [], 0.15)
     assert not ready, "unexpected extra JSON-RPC response after ping"
+
+
+def test_all_notifications_have_no_response(mcp_proc):
+    """JSON-RPC notifications never produce a response, even if unknown."""
+    _init(mcp_proc)
+    for method in ("notifications/initialized", "notifications/progress", "unknown/notification"):
+        mcp_proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method}) + "\n")
+    mcp_proc.stdin.flush()
+    ready, _, _ = select.select([mcp_proc.stdout], [], [], 0.25)
+    assert not ready, "a JSON-RPC notification unexpectedly produced a response"
+    assert _send(mcp_proc, "ping", req_id=2).get("result") == {}
+
+
+def test_tools_call_notification_has_no_side_effect_or_response(mcp_proc):
+    _init(mcp_proc)
+    mcp_proc.stdin.write(json.dumps({
+        "jsonrpc": "2.0", "method": "tools/call",
+        "params": {"name": "alice_ask_pro", "arguments": {"message": "must not run"}},
+    }) + "\n")
+    mcp_proc.stdin.flush()
+    ready, _, _ = select.select([mcp_proc.stdout], [], [], 0.25)
+    assert not ready, "tools/call notification must not execute or produce a response"
+    assert _send(mcp_proc, "ping", req_id=2).get("result") == {}
+
+
+def test_malformed_json_returns_parse_error_and_server_recovers(mcp_proc):
+    mcp_proc.stdin.write('{"jsonrpc":"2.0",\n')
+    mcp_proc.stdin.flush()
+    response = json.loads(_readline(mcp_proc))
+    assert response == {
+        "jsonrpc": "2.0", "id": None,
+        "error": {"code": -32700, "message": "Parse error"},
+    }
+    assert _init(mcp_proc, req_id=2).get("result", {}).get("protocolVersion") == "2024-11-05"
+    assert _send(mcp_proc, "ping", req_id=3).get("result") == {}
+
+
+@pytest.mark.parametrize("message,expected_code", [
+    ({"jsonrpc": "1.0", "id": 4, "method": "ping"}, -32600),
+    ({"jsonrpc": "2.0", "id": 4, "method": "ping", "params": []}, -32602),
+    ({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"arguments": {}}}, -32602),
+    ({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "alice_ask_pro", "arguments": []}}, -32602),
+    ({"jsonrpc": "2.0", "id": 4, "method": "notifications/initialized"}, -32600),
+])
+def test_invalid_jsonrpc_envelopes_return_protocol_errors_and_recover(mcp_proc, message, expected_code):
+    _init(mcp_proc)
+    response, _raw = _send_raw(mcp_proc, message)
+    assert response.get("id") == 4, response
+    assert response.get("error", {}).get("code") == expected_code, response
+    assert _send(mcp_proc, "ping", req_id=5).get("result") == {}
 
 
 def test_stdout_is_pure_json_stderr_has_logs(mcp_proc):

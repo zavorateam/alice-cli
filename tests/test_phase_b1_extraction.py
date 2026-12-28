@@ -1,6 +1,8 @@
 """§3: физический перенос в tools/ (Phase B1)."""
 from pathlib import Path
 
+from tests.fresh_import_support import assert_fresh_import
+
 
 def test_constants_module_exists():
     from tools.constants import uuid7, _FRAME_SEQ, WEBSOCKET_URI
@@ -67,10 +69,38 @@ def test_uuid7_shape():
 
 def test_fresh_import_no_exceptions():
     """Импорт alice_server с нуля не должен падать."""
-    import importlib, sys
-    for m in list(sys.modules):
-        if m in ("alice_server",) or m.startswith(("tools.", "tools")):
-            sys.modules.pop(m, None)
+    assert_fresh_import(
+        """
+import alice_server
+import tools.constants
+import tools.parser
+import tools.transport
+assert alice_server.uuid7 is tools.constants.uuid7
+assert alice_server._parse_nsb_card is tools.parser._parse_nsb_card
+assert alice_server.AliceRpcClient is tools.transport.AliceRpcClient
+"""
+    )
+
+
+def test_fresh_import_check_preserves_caller_module_objects():
     import alice_server
-    import tools.constants, tools.parser, tools.transport
-    assert alice_server.uuid7 is tools.constants.uuid7
+    import tools
+    import tools.constants
+
+    server_before = alice_server
+    package_before = tools
+    constants_before = tools.constants
+
+    assert_fresh_import(
+        """
+import alice_server
+import tools.constants
+assert alice_server.uuid7 is tools.constants.uuid7
+"""
+    )
+
+    import sys
+    assert sys.modules["alice_server"] is server_before
+    assert sys.modules["tools"] is package_before
+    assert sys.modules["tools.constants"] is constants_before
+    assert tools.constants is constants_before

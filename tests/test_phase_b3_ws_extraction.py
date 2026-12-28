@@ -1,6 +1,8 @@
 """Phase B3: AliceWsEngine физически в tools/transport.py."""
 from pathlib import Path
 
+from tests.fresh_import_support import assert_fresh_import
+
 
 def test_ws_engine_physically_in_transport():
     tr = Path("tools/transport.py").read_text()
@@ -46,8 +48,11 @@ def test_ws_engine_has_all_methods():
 
 
 def test_alice_server_imports_ok():
-    import importlib, sys
-    for m in list(sys.modules):
-        if m == "alice_server" or m.startswith("tools."):
-            sys.modules.pop(m, None)
-    importlib.import_module("alice_server")
+    assert_fresh_import(
+        """
+import alice_server
+import tools.transport
+assert alice_server.AliceWsEngine is tools.transport.AliceWsEngine
+assert alice_server.AliceRpcClient is tools.transport.AliceRpcClient
+"""
+    )
