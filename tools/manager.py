@@ -845,12 +845,16 @@ class AliceMcpServer:
         """
         try:
             return await self._handle_tool_call_impl(tool_name, arguments)
-        except Exception:
-            logger.exception("tools/call %s failed", tool_name)
+        except Exception as exc:
+            error_id = _uuid.uuid4().hex[:12]
+            logger.error(
+                "tools/call %s failed error_id=%s exception_type=%s",
+                tool_name, error_id, type(exc).__name__,
+            )
             return {"isError": True, "content": [
                 {"type": "text", "text": (
                     "[Ошибка]: не удалось выполнить инструмент; "
-                    "подробности доступны в локальном журнале приложения."
+                    f"код ошибки {error_id} указан в локальном журнале приложения."
                 )},
             ]}
 

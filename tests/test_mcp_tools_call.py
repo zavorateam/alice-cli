@@ -189,7 +189,7 @@ def await_sync(coro):
     return asyncio.run(coro)
 
 
-def test_tools_call_exception_is_caught_and_returned_as_iserror():
+def test_tools_call_exception_is_caught_without_reflecting_exception_details(caplog):
     """Исключение внутри tools/call → isError с текстом, а не JSON-RPC id:null.
 
     Раньше исключение долетало до внешнего обработчика run_stdio и клиент
@@ -218,3 +218,6 @@ def test_tools_call_exception_is_caught_and_returned_as_iserror():
     assert "ConnectionError" not in text
     assert "SECRET_SENTINEL" not in text
     assert "/home/private/token.txt" not in text
+    assert "SECRET_SENTINEL" not in caplog.text
+    assert "/home/private/token.txt" not in caplog.text
+    assert "error_id=" in caplog.text
