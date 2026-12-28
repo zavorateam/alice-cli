@@ -203,4 +203,3 @@ def test_observer_only_server_exposes_exactly_two_routes(monkeypatch):
             assert client.post("/chat", content="hello").status_code == 404
     finally:
         asyncio.run(session_registry.close())
-
