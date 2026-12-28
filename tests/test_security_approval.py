@@ -68,6 +68,65 @@ def test_render_tool_approval_lists_meeseeks_batch_tasks():
     assert "посчитай файлы" in text
 
 
+def test_shell_blocklist_detects_newline_separated_commands():
+    from local_tools import ShellTool
+
+    assert ShellTool._extract_command_heads("echo safe\nrm -rf /tmp/x") == ["echo", "rm"]
+
+
+def test_shell_blocklist_preserves_multiline_quoted_arguments():
+    from local_tools import ShellTool
+
+    command = 'printf "%s" "first line\nrm -rf /tmp/x\nlast line"'
+    assert ShellTool._extract_command_heads(command) == ["printf"]
+
+
+def test_shell_blocklist_ignores_here_document_body():
+    from local_tools import ShellTool
+
+    command = "cat <<'PAYLOAD'\nrm -rf /tmp/x\nPAYLOAD\nprintf done"
+    assert ShellTool._extract_command_heads(command) == ["cat", "printf"]
+
+
+def test_shell_blocklist_handles_tab_stripping_here_document():
+    from local_tools import ShellTool
+
+    command = "cat <<-PAYLOAD\n\trm -rf /tmp/x\n\tPAYLOAD\necho done"
+    assert ShellTool._extract_command_heads(command) == ["cat", "echo"]
+
+
+def test_shell_blocklist_handles_crlf_here_document_and_scans_following_commands():
+    from local_tools import ShellTool
+
+    command = "cat <<'PAYLOAD'\r\nrm -rf /tmp/x\r\nPAYLOAD\r\necho safe\r\nrm -rf /tmp/y"
+    assert ShellTool._extract_command_heads(command) == ["cat", "echo", "rm"]
+
+
+def test_shell_blocklist_does_not_split_escaped_newline():
+    from local_tools import ShellTool
+
+    command = "echo safe \\\nrm -rf /tmp/x"
+    assert ShellTool._extract_command_heads(command) == ["echo"]
+
+
+def test_shell_blocklist_denies_before_spawning_for_multiline_command(monkeypatch):
+    from local_tools import ShellTool
+
+    calls = []
+
+    async def spawn(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("blocked command must not start a subprocess")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", spawn)
+    tool = ShellTool(strict=False, blocklist=["rm"])
+    result = asyncio.run(tool.execute({"cmd": "echo safe\nrm -rf /tmp/x"}))
+
+    assert result.success is False
+    assert "заблокирована" in (result.error or "")
+    assert calls == []
+
+
 # ---------- H2: /exec через approval ----------
 
 class _ToolsRecorder:

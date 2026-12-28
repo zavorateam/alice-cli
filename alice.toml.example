@@ -87,8 +87,10 @@ default_agent = "pro"
 # [shell] — ShellTool
 # ===========================================================================
 # Безопасные дефолты сохраняются: strict=true, blocklist не отключается.
-# ВНИМАНИЕ: strict=false разрешает пайпы и `&&`; blocklist по первым токенам
-# не является security boundary. Используйте только для доверенной среды.
+# ВНИМАНИЕ: strict=false разрешает shell syntax; blocklist проверяет первые
+# токены в известных цепочках (;, |, &&, ||, newline), но не является security
+# boundary и не разбирает все shell-конструкции ($(), backticks, `&`, eval и др.).
+# Используйте только в доверенной среде; для недоверенного ввода нужен OS sandbox.
 [shell]
 enabled = true
 strict = true

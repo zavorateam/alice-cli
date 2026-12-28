@@ -159,3 +159,25 @@ def test_sanitize_shell_env_drops_pass_auth_session():
     for leaked in ("DB_PASS", "MYSQL_PASSWD", "MY_AUTH", "AUTH_HEADER",
                    "SESSION_ID", "SESSION_TOKEN", "BEARER", "JWT_KEY"):
         assert leaked not in cleaned, f"{leaked} утёк в дочерний процесс"
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r\n"])
+def test_blocklist_rejects_commands_after_newline_before_spawn(separator, monkeypatch):
+    """Перевод строки — разделитель команд в shell и не должен обходить denylist."""
+    tool = ShellTool(strict=False, blocklist=["rm"])
+    spawned = False
+
+    async def forbidden_spawn(*args, **kwargs):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("blocked command reached subprocess creation")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", forbidden_spawn)
+
+    result = asyncio.run(
+        tool.execute({"cmd": f"echo harmless{separator}rm -rf /tmp/target"})
+    )
+
+    assert not result.success
+    assert "rm" in (result.error or "")
+    assert spawned is False

@@ -31,6 +31,133 @@ def test_tools_call_unknown_tool_returns_error():
     assert any(kw in result["content"][0]["text"].lower() for kw in ("неизвест", "unknown", "auth", "авторизация"))
 
 
+def test_unknown_tool_is_rejected_before_auth_or_manager_creation():
+    mcp = _server()
+    calls = []
+
+    async def unexpected_manager(auth):
+        calls.append(auth)
+        raise AssertionError("unknown tool must be rejected before manager/auth resolution")
+
+    mcp._get_manager_for_call = unexpected_manager
+    result = await_sync(mcp.handle_tool_call("alice_ask_not_a_registered_agent", {"message": "hi"}))
+
+    assert result["isError"] is True
+    assert "неизвестный инструмент" in result["content"][0]["text"].lower()
+    assert calls == []
+
+
+@pytest.mark.parametrize("arguments", [
+    {},
+    {"message": 123},
+    {"message": "hello", "unexpected": "not advertised"},
+])
+def test_tools_call_arguments_must_match_advertised_schema_before_auth(arguments):
+    """Required/type/additionalProperties rules are enforced before manager creation."""
+    mcp = _server()
+    calls = []
+
+    async def unexpected_manager(auth):
+        calls.append(auth)
+        raise AssertionError("schema-invalid tools/call must not initialize auth/manager")
+
+    mcp._get_manager_for_call = unexpected_manager
+    result = await_sync(mcp.handle_tool_call("alice_ask_pro", arguments))
+
+    assert result["isError"] is True
+    assert "аргумент" in result["content"][0]["text"].lower()
+    assert calls == []
+
+
+def test_click_action_arguments_must_match_its_advertised_schema_before_auth():
+    mcp = _server()
+    calls = []
+
+    async def unexpected_manager(auth):
+        calls.append(auth)
+        raise AssertionError("schema-invalid tools/call must not initialize auth/manager")
+
+    mcp._get_manager_for_call = unexpected_manager
+    result = await_sync(mcp.handle_tool_call(
+        "alice_click_action", {"action_text": "open", "unexpected": True},
+    ))
+
+    assert result["isError"] is True
+    assert calls == []
+
+
+def test_legacy_agent_tool_name_uses_same_advertised_schema_before_auth():
+    from agents.registry import registry
+
+    mcp = _server()
+    agent = next(agent for agent in registry.list_all() if agent.id)
+    calls = []
+
+    async def unexpected_manager(auth):
+        calls.append(auth)
+        raise AssertionError("legacy schema-invalid tools/call must not initialize manager")
+
+    mcp._get_manager_for_call = unexpected_manager
+    result = await_sync(mcp.handle_tool_call(f"alice_ask_{agent.id}", {"message": "ok", "extra": True}))
+
+    assert result["isError"] is True
+    assert calls == []
+
+
+def test_legacy_registered_agent_tool_name_still_reaches_auth_resolution():
+    from agents.registry import registry
+
+    mcp = _server()
+    agent = next(agent for agent in registry.list_all() if agent.id)
+    calls = []
+
+    async def auth_resolution(auth):
+        calls.append(auth)
+        return None, "auth resolution reached"
+
+    mcp._get_manager_for_call = auth_resolution
+    result = await_sync(mcp.handle_tool_call(
+        f"alice_ask_{agent.id}", {"message": "hi", "auth": "provided"},
+    ))
+
+    assert calls == ["provided"]
+    assert "auth resolution reached" in result["content"][0]["text"]
+
+
+def test_disabled_agent_is_not_advertised_or_accepted_by_readable_or_legacy_name(monkeypatch):
+    from types import SimpleNamespace
+
+    from agents.registry import registry
+
+    agent = next(agent for agent in registry.list_all() if registry._is_enabled(agent) and agent.id)
+    mcp = _server()
+    readable_suffix = next(
+        suffix for suffix, agent_id in mcp._tool_index().items() if agent_id == agent.id
+    )
+    readable_name = f"alice_ask_{readable_suffix}"
+    legacy_name = f"alice_ask_{agent.id}"
+    disabled_overrides = dict(registry._overrides)
+    disabled_overrides[agent.id.lower()] = SimpleNamespace(enabled=False)
+    monkeypatch.setattr(registry, "_overrides", disabled_overrides)
+
+    advertised = {tool["name"] for tool in mcp._get_tools_definition()}
+    assert readable_name not in advertised
+    assert agent.id not in mcp._tool_index().values()
+
+    manager_calls = []
+
+    async def unexpected_manager(auth):
+        manager_calls.append(auth)
+        raise AssertionError("disabled MCP identifiers must be rejected before auth/manager resolution")
+
+    mcp._get_manager_for_call = unexpected_manager
+    for tool_name in (readable_name, legacy_name):
+        result = await_sync(mcp.handle_tool_call(tool_name, {"message": "must not execute"}))
+        assert result["isError"] is True
+        assert "неизвестный инструмент" in result["content"][0]["text"].lower()
+    assert manager_calls == []
+
+
 def test_tools_call_bad_auth_param_returns_error():
     """Мусорный auth-параметр не должен ронять verify_credentials."""
     mcp = _server()

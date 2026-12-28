@@ -155,6 +155,19 @@ def test_response_format_json_schema():
     assert "strictly valid" in p
 
 
+def test_responses_text_format_description_is_preserved_in_prompt():
+    client, session = _client(['{"ok": true}'])
+    response = client.post("/v1/responses", json={
+        "model": "alice-base", "input": "return json",
+        "text": {"format": {
+            "type": "json_schema", "schema": {"type": "object"},
+            "description": "A result object with an ok flag.",
+        }},
+    })
+    assert response.status_code == 200, response.text[:400]
+    assert "Schema description: A result object with an ok flag." in session.prompts[0]
+
+
 def test_response_format_unknown_type_400():
     client, _ = _client([])
     r = client.post("/v1/responses", json={
@@ -174,3 +187,110 @@ def test_response_format_json_schema_missing_schema():
     })
     assert r.status_code == 400
     assert "schema" in r.text.lower()
+
+
+def test_responses_contract_fields_fail_before_catalog_or_session():
+    catalog = ModelCatalog(manager_provider=lambda: None)
+    catalog_calls = []
+    catalog.get_state = lambda model: catalog_calls.append(model)
+
+    class CountingRegistry(_Reg):
+        def __init__(self):
+            super().__init__(_ScriptedSession(["unused"]))
+            self.calls = 0
+
+        async def acquire(self, sid):
+            self.calls += 1
+            return await super().acquire(sid)
+
+    registry = CountingRegistry()
+    app = FastAPI()
+    attach_openai_routes(app, catalog, registry)
+    client = TestClient(app)
+    base = {"model": "alice-base", "input": "hi"}
+    invalid_bodies = [
+        {"metadata": "bad"}, {"metadata": []},
+        {"metadata": {"session_id": 7}}, {"metadata": {"session_id": []}},
+        {"metadata": {"session_id": "s", "tag": "ignored"}},
+        {"stream": "false"}, {"stream": 1},
+        {"store": "false"}, {"store": 0},
+        {"parallel_tool_calls": "false"}, {"parallel_tool_calls": 1},
+        {"tools": {}}, {"tools": ["not-an-object"]},
+        {"tools": [{"type": "function", "function": []}]},
+        {"tools": [{"type": "other"}]},
+        {"previous_response_id": []}, {"instructions": 7},
+        {"tool_choice": 1}, {"tool_choice": {"type": "function", "function": []}},
+        {"input": [{"type": "message", "role": "function", "content": "bad"}]},
+        {"text": {"format": {"type": "json_schema", "schema": {
+            "type": "object",
+        }, "strict": "false"}}},
+        {"text": {"format": {"type": "json_schema", "schema": {
+            "type": "object",
+        }, "strict": 1}}},
+        {"text": {"format": {"type": "json_schema", "schema": {
+            "type": "object",
+        }, "description": ["not a string"]}}},
+        {"tools": [{"type": "function", "name": "lookup",
+                    "parameters": {"type": "object"}}]},
+        {"tools": [{"type": "function", "name": "lookup",
+                    "parameters": {"type": "object"}, "strict": True}]},
+        {"tools": [{"type": "function", "name": "lookup",
+                    "parameters": {"type": "object"}, "strict": "false"}]},
+        {"tools": [{"type": "function", "function": {
+            "name": "lookup", "parameters": {"type": "object"}, "strict": True,
+        }}]},
+        {"tools": [{"type": "function", "function": {
+            "name": "lookup", "parameters": {"type": "object"}, "strict": 1,
+        }}]},
+        {"tools": [{"type": "function", "function": {
+            "name": "lookup", "description": [], "strict": False,
+            "parameters": {"type": "object"},
+        }}]},
+        {"text": {"verbosity": "high"}},
+        {"stream_options": {"include_obfuscation": False}},
+        {"input": [{"type": "message", "role": "assistant", "phase": "final_answer", "content": "x"}]},
+        {"input": [{"type": "message", "role": "user", "content": [{
+            "type": "input_text", "text": "hi", "prompt_cache_breakpoint": {"mode": "explicit"},
+        }]}]},
+        {"input": [{"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}", "namespace": "n"}]},
+    ]
+    unsupported_fields = (
+        "temperature", "top_p", "max_output_tokens", "truncation", "reasoning",
+        "include", "background", "max_tool_calls", "prompt", "service_tier",
+        "user", "safety_identifier", "prompt_cache_key", "prompt_cache_retention",
+        "conversation", "top_logprobs", "access_programs", "background_options",
+        "context_management", "image", "moderation", "prompt_cache_options",
+        "storage_routing",
+    )
+    invalid_bodies.extend({field: None} for field in unsupported_fields)
+    for extra in invalid_bodies:
+        response = client.post("/v1/responses", json={**base, **extra})
+        assert response.status_code == 400, (extra, response.text[:500])
+        assert response.json()["error"]["type"] == "invalid_request_error"
+    assert catalog_calls == []
+    assert registry.calls == 0
+
+
+def test_responses_absent_defaults_and_actual_booleans_are_accepted():
+    client, _ = _client([
+        "defaults accepted", "booleans accepted", '{"ok": true}',
+        '{"ok": true}',
+    ])
+    absent = client.post("/v1/responses", json={"model": "alice-base", "input": "hi"})
+    assert absent.status_code == 200, absent.text[:500]
+    explicit = client.post("/v1/responses", json={
+        "model": "alice-base", "input": "hi", "metadata": {"session_id": None},
+        "stream": False, "store": True, "parallel_tool_calls": False,
+        "tools": [], "tool_choice": "auto", "instructions": None,
+        "vendor_extension": {"opaque": True},
+    })
+    assert explicit.status_code == 200, explicit.text[:500]
+    for strict in (False, True):
+        formatted = client.post("/v1/responses", json={
+            "model": "alice-base", "input": "hi",
+            "text": {"format": {
+                "type": "json_schema", "schema": {"type": "object"},
+                "strict": strict,
+            }},
+        })
+        assert formatted.status_code == 200, formatted.text[:500]

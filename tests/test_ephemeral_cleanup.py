@@ -104,6 +104,8 @@ def test_chat_stream_ephemeral_cleanup():
 
 
 def test_chat_explicit_sid_kept():
+    from tools.gateway import _principal_session_id
+
     client, mgr, reg = _setup()
     r = client.post("/v1/chat/completions",
                     headers={"X-Alice-Session-ID": "sticky"},
@@ -111,7 +113,9 @@ def test_chat_explicit_sid_kept():
                           "messages": [{"role": "user", "content": "hi"}]})
     assert r.status_code == 200
     assert len(reg) == 1
-    assert "sticky" in reg._sessions
+    expected_session_id = _principal_session_id("local-loopback", "sticky")
+    assert expected_session_id in reg._sessions
+    assert "sticky" not in reg._sessions
     assert mgr.deleted == []  # сессия не тронута
 
 

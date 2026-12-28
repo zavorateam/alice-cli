@@ -20,6 +20,7 @@ import websockets
 
 from websockets.exceptions import ConnectionClosed
 from alice_auth import AliceCredentials
+from agents.base import AliceTurnResponse
 from alice_server import AliceWsEngine
 from tools.constants import uuid7
 
@@ -60,6 +61,18 @@ def _deferred_frame(ref: str, text: str, is_last: bool = False) -> str:
             },
         }
     })
+
+
+def _error_frame(ref: str, message: str = "request failed") -> str:
+    return json.dumps({"directive": {
+        "header": {"name": "ErrorMessage", "refMessageId": ref},
+        "payload": {"message": message},
+    }})
+
+
+def _seed_accumulator(eng: AliceWsEngine, ref: str, text: str) -> None:
+    eng._accumulated_turns[ref] = AliceTurnResponse(dialog_id="", request_id=ref)
+    eng._accumulated_text[ref] = text
 
 
 async def _drain_queue(q):
@@ -151,6 +164,226 @@ def test_listener_isolates_refs():
         assert [t.text for t in a_turns] == ["A1", "A1A2", "A1A2A3"]
         assert [t.text for t in b_turns] == ["B1", "B1B2"]
     asyncio.run(run())
+
+
+def test_terminal_response_ignores_duplicate_and_late_frames():
+    async def run():
+        eng = AliceWsEngine(_creds())
+        queue = asyncio.Queue()
+        eng._pending_responses["r1"] = queue
+        from agents import registry, ensure_agents_registered
+        ensure_agents_registered()
+        eng._active_agents_by_req["r1"] = registry.get("pro")
+        vins = json.dumps({"directive": {
+            "header": {"name": "VinsResponse", "refMessageId": "r1"},
+            "payload": {"effective_alice_2_settings": {"mode": "Base"}},
+        }})
+        eng.ws = _FakeWS([
+            _deferred_frame("r1", "done", is_last=True),
+            _deferred_frame("r1", "duplicate", is_last=True),
+            vins,
+            ConnectionClosed(None, None),
+        ])
+        eng.is_connected = True
+        await eng._listen_loop()
+        turns = await _drain_queue(queue)
+        assert len(turns) == 1
+        assert turns[0].text == "done"
+        assert turns[0].is_finished is True
+        assert eng.effective_by_req == {}
+    asyncio.run(run())
+
+
+def test_send_failure_cleans_all_request_state(monkeypatch):
+    async def run():
+        eng = AliceWsEngine(_creds())
+        from agents import registry, ensure_agents_registered
+        ensure_agents_registered()
+        agent = registry.get("pro")
+
+        async def fail_send(_payload):
+            raise ConnectionError("synthetic send failure")
+
+        monkeypatch.setattr(eng, "_send_json", fail_send)
+        with pytest.raises(ConnectionError, match="synthetic send failure"):
+            async for _ in eng.send_text_input("hello", "dialog", agent):
+                pass
+        assert eng._pending_responses == {}
+        assert eng._active_agents_by_req == {}
+        assert eng.requested_mode_by_req == {}
+        assert eng.effective_by_req == {}
+        assert eng._accumulated_turns == {}
+        assert eng._accumulated_text == {}
+        assert eng._terminal_requests == set()
+    asyncio.run(run())
+
+
+def test_error_message_cleans_only_its_request_accumulators():
+    async def run():
+        eng = AliceWsEngine(_creds())
+        qa, qb = asyncio.Queue(), asyncio.Queue()
+        from agents import registry, ensure_agents_registered
+        ensure_agents_registered()
+        agent = registry.get("pro")
+        eng._pending_responses.update({"A": qa, "B": qb})
+        eng._active_agents_by_req.update({"A": agent, "B": agent})
+        _seed_accumulator(eng, "A", "partial A")
+        _seed_accumulator(eng, "B", "partial B")
+        eng.ws = _FakeWS([
+            _deferred_frame("A", "partial A"),
+            _deferred_frame("B", "partial B"),
+            _error_frame("A"),
+            ConnectionClosed(None, None),
+        ])
+        eng.is_connected = True
+        await eng._listen_loop()
+
+        error_turns = await _drain_queue(qa)
+        assert len(error_turns) == 2
+        assert error_turns[-1].error == "request failed"
+        assert "A" not in eng._accumulated_turns
+        assert "A" not in eng._accumulated_text
+        assert eng._accumulated_turns["B"].request_id == "B"
+        assert eng._accumulated_text["B"] == "partial B"
+
+    asyncio.run(run())
+
+
+def test_timeout_cleans_only_timed_out_request_accumulators(monkeypatch):
+    async def run():
+        from agents import ensure_agents_registered, registry
+        ensure_agents_registered()
+        eng = AliceWsEngine(_creds())
+        agent = registry.get("pro")
+        original_timeout = agent.timeout
+        agent.timeout = 0.01
+        # Extraction tests evict/re-import tools.transport after this module
+        # has captured AliceWsEngine from alice_server at collection time.
+        # Patch the globals actually used by that captured method, not a
+        # potentially newer tools.transport module object.
+        monkeypatch.setitem(
+            AliceWsEngine.send_text_input.__globals__, "uuid7", lambda: "timed-out"
+        )
+        _seed_accumulator(eng, "timed-out", "timed out partial")
+        _seed_accumulator(eng, "other", "other partial")
+
+        async def noop_send(_payload):
+            return None
+
+        monkeypatch.setattr(eng, "_send_json", noop_send)
+        try:
+            turns = [turn async for turn in eng.send_text_input("hello", "dialog", agent)]
+        finally:
+            agent.timeout = original_timeout
+
+        assert len(turns) == 1 and turns[0].is_finished
+        assert "Таймаут" in (turns[0].error or "")
+        assert "timed-out" not in eng._accumulated_turns
+        assert "timed-out" not in eng._accumulated_text
+        assert eng._accumulated_turns["other"].request_id == "other"
+        assert eng._accumulated_text["other"] == "other partial"
+
+    asyncio.run(run())
+
+
+def test_cancelled_request_cleans_only_its_accumulators(monkeypatch):
+    async def run():
+        from agents import ensure_agents_registered, registry
+        ensure_agents_registered()
+        eng = AliceWsEngine(_creds())
+        agent = registry.get("pro")
+        # See the timeout test: module re-imports can split class and module
+        # identities, so patch the function's real global namespace.
+        monkeypatch.setitem(
+            AliceWsEngine.send_text_input.__globals__, "uuid7", lambda: "cancelled"
+        )
+        _seed_accumulator(eng, "cancelled", "cancelled partial")
+        _seed_accumulator(eng, "other", "other partial")
+        send_started = asyncio.Event()
+
+        async def noop_send(_payload):
+            send_started.set()
+
+        monkeypatch.setattr(eng, "_send_json", noop_send)
+
+        async def consume():
+            async for _ in eng.send_text_input("hello", "dialog", agent):
+                pass
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(send_started.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert "cancelled" not in eng._accumulated_turns
+        assert "cancelled" not in eng._accumulated_text
+        assert eng._accumulated_turns["other"].request_id == "other"
+        assert eng._accumulated_text["other"] == "other partial"
+
+    asyncio.run(run())
+
+
+def test_listener_skips_malformed_frames_and_continues():
+    async def run():
+        turns, _ = await _run_listener([
+            json.dumps([]),
+            json.dumps({"directive": {"header": []}}),
+            _deferred_frame("r1", "valid", is_last=True),
+        ])
+        assert [turn.text for turn in turns] == ["valid"]
+    asyncio.run(run())
+
+
+def test_raw_debug_frame_dump_restricts_permissions_and_caps_size(tmp_path, monkeypatch):
+    from tools import transport
+
+    dump = tmp_path / "alice.raw.jsonl"
+    dump.write_text("", encoding="utf-8")
+    dump.chmod(0o644)
+    monkeypatch.setattr(transport, "MAX_DEBUG_FRAME_DUMP_BYTES", 40)
+
+    transport._append_raw_debug_frame(str(dump), {"frame": "first"})
+    assert dump.stat().st_mode & 0o777 == 0o600
+    first_size = dump.stat().st_size
+    assert first_size > 0
+
+    transport._append_raw_debug_frame(str(dump), {"frame": "second"})
+    second_size = dump.stat().st_size
+    assert first_size < second_size <= 40
+
+    transport._append_raw_debug_frame(str(dump), {"frame": "third"})
+    assert dump.stat().st_size == second_size
+    assert [json.loads(line)["frame"] for line in dump.read_text().splitlines()] == [
+        "first", "second",
+    ]
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "O_NOFOLLOW"), reason="O_NOFOLLOW unavailable")
+def test_raw_debug_frame_dump_refuses_symlink_target(tmp_path):
+    from tools import transport
+
+    target = tmp_path / "target.jsonl"
+    target.write_text("do not modify", encoding="utf-8")
+    link = tmp_path / "link.jsonl"
+    link.symlink_to(target)
+
+    transport._append_raw_debug_frame(str(link), {"frame": "private"})
+
+    assert target.read_text(encoding="utf-8") == "do not modify"
+
+
+def test_raw_debug_frame_dump_does_not_truncate_preexisting_oversized_file(tmp_path, monkeypatch):
+    from tools import transport
+
+    dump = tmp_path / "existing.raw.jsonl"
+    original = b"existing user data beyond cap"
+    dump.write_bytes(original)
+    monkeypatch.setattr(transport, "MAX_DEBUG_FRAME_DUMP_BYTES", 8)
+
+    transport._append_raw_debug_frame(str(dump), {"frame": "new"})
+
+    assert dump.read_bytes() == original
 
 
 # ---------- start() idempotency ----------

@@ -1075,6 +1075,10 @@ async def async_main():
             stream=sys.stderr,
         )
 
+    # Validate local configuration before any credential prompt or network
+    # healthcheck, so a broken TOML file is reported deterministically offline.
+    alice_config = _load_alice_config(args.config)
+
     creds = load_credentials_with_cookies(
         token_source=args.auth or args.token,
         cookies_source=args.cookies,
@@ -1098,57 +1102,56 @@ async def async_main():
         auth_str = "OAuth + cookies"
     print(f"{ACCENT_GREEN}✓{RESET} {msg} | {BOLD}{auth_str}{RESET}")
 
-    # Пользовательская TOML-конфигурация: единственный источник overrides.
-    alice_config = _load_alice_config(args.config)
     if alice_config is not None and not alice_config.is_empty():
         print(f"{TEXT_MUTED}Конфигурация: {', '.join(str(s) for s in alice_config.sources)}{RESET}")
 
     manager = AliceAgentManager(
         creds, verbose=args.verbose, show_thinking=args.thinking, config=alice_config,
     )
+    tools = None
     try:
-        await manager.initialize(initial_dialog_id=args.dialog_id)
-    except Exception as e:
-        print(f"\n\033[31m[Ошибка подключения]: {type(e).__name__}: {e}{RESET}")
-        sys.exit(1)
+        try:
+            await manager.initialize(initial_dialog_id=args.dialog_id)
+        except Exception as e:
+            print(f"\n\033[31m[Ошибка подключения]: {type(e).__name__}: {e}{RESET}")
+            sys.exit(1)
 
-    # --agent разрешается через общий реестр (§6): явная ошибка вместо подмены.
-    # Без --agent берётся default_agent из конфигурации.
-    try:
-        args.agent = registry.resolve(args.agent).id
-    except AgentNotFoundError:
-        print(
-            f"\033[31m[Ошибка]: агент '{args.agent}' не найден. "
-            f"Доступные: {', '.join(sorted(registry.known_ids()))}{RESET}"
-        )
-        sys.exit(1)
-    except AgentAmbiguousError as e:
-        print(
-            f"\033[31m[Ошибка]: неоднозначный агент '{args.agent}'. "
-            f"Кандидаты: {', '.join(e.candidates)}{RESET}"
-        )
-        sys.exit(1)
-
-    tools, raw_cfg = await _resolve_tools(args, alice_config)
-
-    session = AliceCliSession(
-        manager=manager, default_agent=args.agent, ephemeral=args.ephemeral,
-        yolo=args.yolo, show_thinking=args.thinking, config=alice_config,
-    )
-    if args.dialog_id:
-        session.dialog_id = args.dialog_id
-        session.active_suggestions = []
-
-    if tools:
-        session.tools = tools
-        session.bridge = _build_bridge(manager, tools, args.agent, session, args.thinking)
-        if not args.no_meeseeks:
-            session.meeseeks_pool = _build_meeseeks(
-                manager, tools, raw_cfg, session, args.thinking, config=alice_config,
+        # --agent разрешается через общий реестр (§6): явная ошибка вместо подмены.
+        # Без --agent берётся default_agent из конфигурации.
+        try:
+            args.agent = registry.resolve(args.agent).id
+        except AgentNotFoundError:
+            print(
+                f"\033[31m[Ошибка]: агент '{args.agent}' не найден. "
+                f"Доступные: {', '.join(sorted(registry.known_ids()))}{RESET}"
             )
-        session.expert_bridge = _build_expert_bridge(manager, tools, session, args.thinking)
+            sys.exit(1)
+        except AgentAmbiguousError as e:
+            print(
+                f"\033[31m[Ошибка]: неоднозначный агент '{args.agent}'. "
+                f"Кандидаты: {', '.join(e.candidates)}{RESET}"
+            )
+            sys.exit(1)
 
-    try:
+        tools, raw_cfg = await _resolve_tools(args, alice_config)
+
+        session = AliceCliSession(
+            manager=manager, default_agent=args.agent, ephemeral=args.ephemeral,
+            yolo=args.yolo, show_thinking=args.thinking, config=alice_config,
+        )
+        if args.dialog_id:
+            session.dialog_id = args.dialog_id
+            session.active_suggestions = []
+
+        if tools:
+            session.tools = tools
+            session.bridge = _build_bridge(manager, tools, args.agent, session, args.thinking)
+            if not args.no_meeseeks:
+                session.meeseeks_pool = _build_meeseeks(
+                    manager, tools, raw_cfg, session, args.thinking, config=alice_config,
+                )
+            session.expert_bridge = _build_expert_bridge(manager, tools, session, args.thinking)
+
         await session.run_loop()
     finally:
         if tools:

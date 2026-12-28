@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -26,6 +27,43 @@ from tools.effective import EffectiveMode, normalize_effective_mode
 from tools.manager import SessionConflictError
 
 logger = logging.getLogger("alice_gateway")
+_PRINCIPAL_FINGERPRINT_KEY = os.urandom(32)
+MAX_GATEWAY_REQUEST_BODY_BYTES = 8 * 1024 * 1024
+MAX_GATEWAY_BODY_READ_SECONDS = 30.0
+MAX_CONCURRENT_GATEWAY_REQUESTS = 8
+MAX_FUNCTION_TOOL_SCHEMA_BYTES = 64 * 1024
+
+# These OpenAI request controls are recognized by the public APIs but are not
+# mapped to Alice's upstream request. Reject them rather than silently implying
+# that the requested generation, storage, moderation or cache behavior applied.
+_UNSUPPORTED_CHAT_REQUEST_FIELDS = (
+    "temperature", "top_p", "stop", "n", "frequency_penalty",
+    "presence_penalty", "seed", "logit_bias", "logprobs", "top_logprobs",
+    "max_tokens", "max_completion_tokens", "modalities", "audio",
+    "prediction", "functions", "function_call", "service_tier", "moderation",
+    "prompt_cache_key", "prompt_cache_options", "prompt_cache_retention",
+    "reasoning_effort", "safety_identifier", "store", "user", "verbosity",
+    "web_search_options",
+)
+_UNSUPPORTED_RESPONSES_REQUEST_FIELDS = (
+    "temperature", "top_p", "max_output_tokens", "truncation", "reasoning",
+    "include", "background", "max_tool_calls", "prompt", "service_tier",
+    "user", "safety_identifier", "prompt_cache_key", "prompt_cache_retention",
+    "conversation", "top_logprobs", "access_programs", "background_options",
+    "context_management", "image", "moderation", "prompt_cache_options",
+    "storage_routing",
+)
+
+
+def _unsupported_request_field_error(body: dict, fields: tuple) -> Optional[dict]:
+    """Return an OpenAI-style 400 for a recognized control the bridge cannot apply."""
+    for field_name in fields:
+        if field_name in body:
+            return {"error": {
+                "message": f"{field_name} is not supported by the Alice gateway",
+                "type": "invalid_request_error",
+            }}
+    return None
 
 # Preset, который просят static app-агенты (Такси, Лавка, Маркет, ...). Если
 # аккаунт не имеет приложения, Alice молча подменяет его на generic preset
@@ -137,7 +175,7 @@ class ResponseStore:
             self._data.pop(k, None)
 
     def put(self, response_id: str, dialog_id: str, model: str,
-            session_id: Optional[str]) -> None:
+            session_id: Optional[str], principal_id: Optional[str] = None) -> None:
         import time as _time
         self._expire()
         if self._max > 0 and len(self._data) >= self._max:
@@ -147,15 +185,17 @@ class ResponseStore:
             "dialog_id": dialog_id,
             "model": model,
             "session_id": session_id,
+            "principal_id": principal_id,
             "ts": _time.time(),
         }
         # обновить позицию (свежий — в конец)
         self._data.move_to_end(response_id)
 
-    def get(self, response_id: str) -> Optional[dict]:
+    def get(self, response_id: str,
+            principal_id: Optional[str] = None) -> Optional[dict]:
         self._expire()
         entry = self._data.get(response_id)
-        if entry is None:
+        if entry is None or entry.get("principal_id") != principal_id:
             return None
         # обновить позицию для LRU
         self._data.move_to_end(response_id)
@@ -644,18 +684,101 @@ def _tool_call_names(messages: List[dict]) -> Dict[str, str]:
 
 
 def _flatten_messages(messages: List[dict]) -> str:
+    """Validate and render the supported text-only Chat Completions history.
+
+    Multimodal parts are rejected rather than silently discarded: Alice's
+    current DSH prompt format has no image/audio payload transport.
+    """
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("messages must be a non-empty array")
+
     parts = []
-    tool_names = _tool_call_names(messages)
-    for m in messages:
-        role = m.get("role", "user")
-        content = m.get("content") or ""
+    tool_names: Dict[str, str] = {}
+    normalized = []
+    allowed_roles = {"system", "developer", "user", "assistant", "tool"}
+    for index, m in enumerate(messages):
+        if not isinstance(m, dict):
+            raise ValueError(f"messages[{index}] must be an object")
+        role = m.get("role")
+        if not isinstance(role, str) or role not in allowed_roles:
+            raise ValueError(f"messages[{index}].role is not supported")
+        for unsupported_field in ("audio", "function_call", "refusal"):
+            if unsupported_field in m:
+                raise ValueError(
+                    f"messages[{index}].{unsupported_field} is not supported"
+                )
+        if role != "tool" and "name" in m:
+            raise ValueError(
+                f"messages[{index}].name is not supported for role {role!r}"
+            )
+
+        tool_calls = m.get("tool_calls")
+        if role == "assistant" and "tool_calls" in m:
+            if not isinstance(tool_calls, list) or not tool_calls:
+                raise ValueError(
+                    f"messages[{index}].tool_calls must be a non-empty array"
+                )
+            for call_index, tc in enumerate(tool_calls):
+                prefix = f"messages[{index}].tool_calls[{call_index}]"
+                if not isinstance(tc, dict):
+                    raise ValueError(f"{prefix} must be an object")
+                if tc.get("type") != "function":
+                    raise ValueError(f"{prefix}.type must be 'function'")
+                if not isinstance(tc.get("id"), str) or not tc["id"].strip():
+                    raise ValueError(f"{prefix}.id must be a non-empty string")
+                fn = tc.get("function")
+                if not isinstance(fn, dict):
+                    raise ValueError(f"{prefix}.function must be an object")
+                if not isinstance(fn.get("name"), str) or not fn["name"].strip():
+                    raise ValueError(f"{prefix}.function.name must be a non-empty string")
+                if not isinstance(fn.get("arguments"), str):
+                    raise ValueError(f"{prefix}.function.arguments must be a string")
+                tool_names[tc["id"]] = fn["name"]
+        elif "tool_calls" in m:
+            raise ValueError(f"messages[{index}].tool_calls is only valid for assistant")
+        else:
+            tool_calls = []
+
+        if role == "tool":
+            call_id = m.get("tool_call_id")
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise ValueError(
+                    f"messages[{index}].tool_call_id must be a non-empty string"
+                )
+
+        content = m.get("content")
         if isinstance(content, list):
-            content = " ".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+            text_parts = []
+            for part_index, item in enumerate(content):
+                prefix = f"messages[{index}].content[{part_index}]"
+                if not isinstance(item, dict):
+                    raise ValueError(f"{prefix} must be an object")
+                if "prompt_cache_breakpoint" in item:
+                    raise ValueError(
+                        f"{prefix}.prompt_cache_breakpoint is not supported"
+                    )
+                if item.get("type") != "text":
+                    raise ValueError(f"{prefix}.type is not supported; only text is accepted")
+                if not isinstance(item.get("text"), str):
+                    raise ValueError(f"{prefix}.text must be a string")
+                text_parts.append(item["text"])
+            content = " ".join(text_parts)
+        elif content is None and role == "assistant" and tool_calls:
+            content = ""
+        elif not isinstance(content, str):
+            raise ValueError(f"messages[{index}].content must be a string or text-part array")
+
+        if role == "assistant" and not content and not tool_calls:
+            raise ValueError(
+                f"messages[{index}].content may be empty only with valid tool_calls"
+            )
+        normalized.append((m, role, content, tool_calls))
+
+    for m, role, content, tool_calls in normalized:
 
         if role in ("system", "developer"):
             parts.append(f"<system_instructions>\n{content}\n</system_instructions>")
         elif role == "assistant":
-            tool_calls = m.get("tool_calls") or []
             if tool_calls:
                 text_part = content.strip() if content else ""
                 if text_part:
@@ -682,7 +805,7 @@ def _flatten_messages(messages: List[dict]) -> str:
             else:
                 parts.append(f"<assistant>\n{content}\n</assistant>")
         elif role == "tool":
-            cid = str(m.get("tool_call_id") or "")
+            cid = m["tool_call_id"]
             name = m.get("name") or tool_names.get(cid) or ""
             parts.append(f'<tool_result tool="{name}" id="{cid}">\n{content}\n</tool_result>')
         else: # user
@@ -694,12 +817,14 @@ def _flatten_messages(messages: List[dict]) -> str:
     return "\n\n".join(parts).strip()
 
 
-def _compact_tool_line(t: dict) -> str:
-    """Одна строка про инструмент без полной JSON Schema.
+def _compact_tool_line(t: dict, *, include_schema: bool = False) -> str:
+    """Render a tool summary and, for OpenAI gateway calls, its full schema.
 
-    DSH-сабагент видит 100+ tool'ов; полные схемы давали ~85 КБ prompt'а,
-    из-за чего Алиса не видела саму задачу (контекст/обрезка). Имя, ключи
-    аргументов и короткое описание — достаточно для выбора и вызова.
+    Internal DSH subagent prompts retain their compact index. OpenAI-compatible
+    Chat/Responses requests opt into the full JSON Schema so the model sees
+    types, descriptions, enums, bounds and nested object/array constraints
+    before producing arguments; post-generation validation alone is not a
+    substitute for providing the schema to the model.
     """
     fn = t.get("function") or {}
     name = fn.get("name", "")
@@ -716,10 +841,14 @@ def _compact_tool_line(t: dict) -> str:
     if not keys:
         keys = [f"{k}?" for k in list(props)[:4]]
     desc = (fn.get("description") or "").strip().replace("\n", " ")
-    if len(desc) > 110:
+    if not include_schema and len(desc) > 110:
         desc = desc[:107] + "..."
     arg_hint = ",".join(keys)
-    return f"- {name}({arg_hint}): {desc}" if arg_hint else f"- {name}: {desc}"
+    line = f"- {name}({arg_hint}): {desc}" if arg_hint else f"- {name}: {desc}"
+    if include_schema:
+        schema_json = json.dumps(params, ensure_ascii=False, separators=(",", ":"))
+        line += f"\n  JSON Schema: {schema_json}"
+    return line
 
 
 def _inject_tool_instructions_str(tools):
@@ -739,7 +868,8 @@ def _inject_tool_instructions_str(tools):
     return "\n".join(lines)
 
 
-def _inject_tool_instructions(prompt: str, tools: List[dict], tool_choice: str) -> str:
+def _inject_tool_instructions(prompt: str, tools: List[dict], tool_choice: str,
+                               *, include_schema: bool = False) -> str:
     """Добавляет к prompt явные определения инструментов и контракт вызова.
 
     Без этого Алиса не знает, какие функции ей доступны — клиент передал tools,
@@ -748,7 +878,7 @@ def _inject_tool_instructions(prompt: str, tools: List[dict], tool_choice: str) 
     """
     lines = ["[SYSTEM — доступные инструменты]"]
     for t in tools:
-        line = _compact_tool_line(t)
+        line = _compact_tool_line(t, include_schema=include_schema)
         if line:
             lines.append(line)
     lines.append("")
@@ -786,6 +916,32 @@ def _forced_function_name(tool_choice) -> Optional[str]:
     fn = tool_choice.get("function") or {}
     name = fn.get("name")
     return name if isinstance(name, str) and name else None
+
+
+def _validate_tool_choice_shape(tool_choice) -> Optional[dict]:
+    """Reject malformed tool_choice before catalog/session side effects."""
+    if isinstance(tool_choice, str):
+        if tool_choice in {"auto", "none", "required"}:
+            return None
+        return {"error": {"message": "tool_choice must be auto, none, required, or a function object",
+                          "type": "invalid_request_error"}}
+    if not isinstance(tool_choice, dict):
+        return {"error": {"message": "tool_choice must be a string or object",
+                          "type": "invalid_request_error"}}
+    if tool_choice.get("type") != "function":
+        return {"error": {"message": "tool_choice object must contain type='function' and a function object",
+                          "type": "invalid_request_error"}}
+    fn = tool_choice.get("function")
+    if fn is None and isinstance(tool_choice.get("name"), str) \
+            and tool_choice["name"]:
+        return None  # Responses shorthand: {type: "function", name: ...}
+    if not isinstance(fn, dict):
+        return {"error": {"message": "tool_choice.function must be an object",
+                          "type": "invalid_request_error"}}
+    if not isinstance(fn.get("name"), str) or not fn["name"]:
+        return {"error": {"message": "tool_choice.function.name must be a non-empty string",
+                          "type": "invalid_request_error"}}
+    return None
 
 
 _JSONSCHEMA_AVAILABLE = None
@@ -854,7 +1010,8 @@ def _validate_tool_calls_args(tool_calls: List[dict],
 
 
 def _validate_tool_request(tools: List[dict], tool_choice,
-                            parallel_tool_calls) -> Optional[dict]:
+                            parallel_tool_calls, *,
+                            responses_api: bool = False) -> Optional[dict]:
     """Валидация tools + tool_choice. Возвращает error_dict или None."""
     if not tools:
         if tool_choice == "required":
@@ -876,10 +1033,28 @@ def _validate_tool_request(tools: List[dict], tool_choice,
         if not isinstance(fn, dict):
             return {"error": {"message": f"tools[{i}].function is not an object",
                               "type": "invalid_request_error"}}
+        strict = fn.get("strict")
+        if strict is not None and not isinstance(strict, bool):
+            return {"error": {"message": f"tools[{i}].function.strict must be a boolean",
+                              "type": "invalid_request_error"}}
+        if responses_api and strict is not False:
+            return {"error": {"message": (
+                f"tools[{i}].strict must be false; strict function-tool behavior "
+                "is not supported by the Alice Responses gateway"
+            ), "type": "invalid_request_error"}}
+        if not responses_api and strict is True:
+            return {"error": {"message": (
+                f"tools[{i}].function.strict=true is not supported by the Alice Chat gateway"
+            ), "type": "invalid_request_error"}}
         name = fn.get("name")
         if not isinstance(name, str) or not name:
             return {"error": {"message": f"tools[{i}].function.name is required",
                               "type": "invalid_request_error"}}
+        description = fn.get("description")
+        if description is not None and not isinstance(description, str):
+            return {"error": {"message": (
+                f"tools[{i}].function.description must be a string"
+            ), "type": "invalid_request_error"}}
         if not re.match(r"^[a-zA-Z0-9_-]{1,64}$", name):
             return {"error": {"message": f"tools[{i}].function.name {name!r} has invalid chars",
                               "type": "invalid_request_error"}}
@@ -901,6 +1076,19 @@ def _validate_tool_request(tools: List[dict], tool_choice,
                     return {"error": {"message": f"tools[{i}].function.parameters is not a valid "
                                                   f"JSON Schema: {e}",
                                       "type": "invalid_request_error"}}
+    try:
+        schema_prompt_bytes = sum(
+            len(_compact_tool_line(tool, include_schema=True).encode("utf-8"))
+            for tool in tools
+        )
+    except (TypeError, ValueError, UnicodeError):
+        return {"error": {"message": "function tool definitions are not JSON-serializable",
+                          "type": "invalid_request_error"}}
+    if schema_prompt_bytes > MAX_FUNCTION_TOOL_SCHEMA_BYTES:
+        return {"error": {"message": (
+            "combined function tool descriptions and JSON Schemas exceed the "
+            f"{MAX_FUNCTION_TOOL_SCHEMA_BYTES}-byte Alice prompt limit"
+        ), "type": "invalid_request_error"}}
     if isinstance(tool_choice, dict):
         forced = _forced_function_name(tool_choice)
         if not forced:
@@ -972,6 +1160,16 @@ def _validate_response_format(rf) -> tuple:
         )
     if t == "json_schema":
         js = rf.get("json_schema") or {}
+        if not isinstance(js, dict):
+            return "", {"error": {"message": "response_format.json_schema must be an object",
+                                  "type": "invalid_request_error"}}
+        if "strict" in js and not isinstance(js["strict"], bool):
+            return "", {"error": {"message": "response_format.json_schema.strict must be a boolean",
+                                  "type": "invalid_request_error"}}
+        description = js.get("description")
+        if description is not None and not isinstance(description, str):
+            return "", {"error": {"message": "response_format.json_schema.description must be a string",
+                                  "type": "invalid_request_error"}}
         schema = js.get("schema")
         if not isinstance(schema, dict):
             return "", {"error": {"message": "response_format.json_schema.schema "
@@ -983,12 +1181,14 @@ def _validate_response_format(rf) -> tuple:
             return "", {"error": {"message": "response_format.json_schema.schema "
                                               "is not JSON-serializable",
                                   "type": "invalid_request_error"}}
-        strict = bool(js.get("strict"))
+        strict = js.get("strict", False)
         instr = (
             "\n\n[system] Answer ONLY with a single valid JSON object "
             "conforming exactly to this JSON Schema. No markdown, no prose."
             f"\nSchema: {schema_repr}"
         )
+        if description:
+            instr += f"\nSchema description: {description}"
         if strict:
             instr += "\nThe response MUST be strictly valid against the schema."
         return instr, None
@@ -1231,6 +1431,13 @@ def _parse_responses_text_format(body: dict) -> tuple:
         # Responses: {type: "json_schema", name, schema, strict}
         # Внутренний _validate_response_format ожидает {type, json_schema: {...}}
         schema = fmt.get("schema")
+        if "strict" in fmt and not isinstance(fmt["strict"], bool):
+            return None, {"error": {"message": "text.format.strict must be a boolean",
+                                    "type": "invalid_request_error"}}
+        description = fmt.get("description")
+        if description is not None and not isinstance(description, str):
+            return None, {"error": {"message": "text.format.description must be a string",
+                                    "type": "invalid_request_error"}}
         if not isinstance(schema, dict):
             return None, {"error": {"message": "text.format.schema is required "
                                               "for json_schema type",
@@ -1239,7 +1446,8 @@ def _parse_responses_text_format(body: dict) -> tuple:
                 "json_schema": {
                     "name": fmt.get("name") or "response",
                     "schema": schema,
-                    "strict": bool(fmt.get("strict")),
+                    "strict": fmt.get("strict", False),
+                    "description": description,
                 }}, None
     return None, {"error": {"message": f"text.format.type={ftype!r} is not supported "
                                         f"(supported: text, json_object, json_schema)",
@@ -1272,6 +1480,7 @@ def _flatten_responses_input(inp) -> str:
     `input` может быть:
       - str: просто текст пользователя
       - list[item]: {type:"message", role, content:[{type:"input_text", text}]}
+                    {type:"function_call", call_id, name, arguments}
                     {type:"function_call_output", call_id, output}
       - list[message]: старый формат Chat Completions (role/content) —
                        принимаем для совместимости
@@ -1285,28 +1494,109 @@ def _flatten_responses_input(inp) -> str:
         if not isinstance(item, dict):
             raise ValueError(f"input[{i}] must be an object")
         itype = item.get("type")
+        if itype == "function_call":
+            if "namespace" in item:
+                raise ValueError(f"input[{i}].namespace is not supported")
+            call_id = item.get("call_id")
+            name = item.get("name")
+            arguments = item.get("arguments")
+            if not all(isinstance(value, str) and value for value in
+                       (call_id, name, arguments)):
+                raise ValueError(
+                    f"input[{i}] function_call requires non-empty string "
+                    "call_id, name and arguments"
+                )
+            parts.append(
+                f"[assistant_function_call id={call_id} name={name}] "
+                f"{arguments}"
+            )
+            continue
         if itype == "function_call_output":
-            call_id = item.get("call_id") or ""
-            output = item.get("output") or ""
+            call_id = item.get("call_id")
+            if not isinstance(call_id, str) or not call_id:
+                raise ValueError(
+                    f"input[{i}] function_call_output requires a non-empty "
+                    "string call_id"
+                )
+            if "output" not in item:
+                raise ValueError(
+                    f"input[{i}] function_call_output requires output"
+                )
+            output = item["output"]
             if isinstance(output, list):
-                # {type: "input_text", text}
-                output = " ".join(c.get("text", "") for c in output
-                                  if isinstance(c, dict))
+                # SDK ResponseFunctionCallOutputItemListParam currently
+                # supports input_text, image, file and audio. Alice's prompt
+                # bridge only represents text, so reject other shapes.
+                text_parts = []
+                for j, content in enumerate(output):
+                    if (not isinstance(content, dict)
+                            or content.get("type") != "input_text"
+                            or not isinstance(content.get("text"), str)):
+                        raise ValueError(
+                            f"input[{i}] function_call_output.output[{j}] "
+                            "must be an input_text item with string text"
+                        )
+                    if "prompt_cache_breakpoint" in content:
+                        raise ValueError(
+                            f"input[{i}] function_call_output.output[{j}]."
+                            "prompt_cache_breakpoint is not supported"
+                        )
+                    text_parts.append(content["text"])
+                output = " ".join(text_parts)
+            elif not isinstance(output, str):
+                raise ValueError(
+                    f"input[{i}] function_call_output.output must be a "
+                    "string or an array of input_text items"
+                )
             parts.append(f"[tool_output id={call_id}] {output}")
             continue
         if itype == "message" or "role" in item:
+            for unsupported_field in ("phase", "name", "refusal"):
+                if unsupported_field in item:
+                    raise ValueError(
+                        f"input[{i}].{unsupported_field} is not supported"
+                    )
             role = item.get("role", "user")
+            if not isinstance(role, str) or role not in {
+                    "system", "developer", "user", "assistant"}:
+                raise ValueError(
+                    f"input[{i}].role must be system, developer, user or assistant"
+                )
             content = item.get("content")
             if isinstance(content, list):
-                text = " ".join(
-                    c.get("text", "") for c in content
-                    if isinstance(c, dict) and c.get("type") in
-                    ("input_text", "output_text", "text")
-                )
+                text_parts = []
+                for j, part in enumerate(content):
+                    if not isinstance(part, dict):
+                        raise ValueError(
+                            f"input[{i}].content[{j}] must be an object"
+                        )
+                    if "prompt_cache_breakpoint" in part:
+                        raise ValueError(
+                            f"input[{i}].content[{j}].prompt_cache_breakpoint "
+                            "is not supported"
+                        )
+                    part_type = part.get("type")
+                    if part_type not in ("input_text", "output_text", "text"):
+                        raise ValueError(
+                            f"input[{i}].content[{j}] type={part_type!r} "
+                            "is not supported (supported: input_text, "
+                            "output_text, text)"
+                        )
+                    part_text = part.get("text")
+                    if not isinstance(part_text, str):
+                        raise ValueError(
+                            f"input[{i}].content[{j}] {part_type} requires "
+                            "a string text field"
+                        )
+                    text_parts.append(part_text)
+                text = " ".join(text_parts)
             elif isinstance(content, str):
                 text = content
             else:
-                text = ""
+                raise ValueError(
+                    f"input[{i}].content must be a string or an array of "
+                    "supported text items"
+                )
             if role in ("system", "developer"):
                 parts.append(f"[{role}] {text}")
             elif role == "assistant":
@@ -1316,7 +1606,7 @@ def _flatten_responses_input(inp) -> str:
             continue
         raise ValueError(
             f"input[{i}].type={itype!r} is not supported "
-            f"(supported: message, function_call_output)"
+            f"(supported: message, function_call, function_call_output)"
         )
     return "\n\n".join(parts).strip()
 
@@ -1592,7 +1882,7 @@ def _trailing_tool_messages(messages: List[dict]) -> List[dict]:
 def _expert_contract_only_prompt(tools: List[dict]) -> str:
     """Первый вызов Expert: ТОЛЬКО контракт, без задачи и system-тегов."""
     from expert_prompt import build_expert_contract
-    return build_expert_contract(tools)
+    return build_expert_contract(tools, include_schemas=True)
 
 
 def _expert_turn_prompt(goal: str, tools: List[dict],
@@ -2056,6 +2346,150 @@ def _check_api_key(request):
     return None
 
 
+def _gateway_principal_id(request) -> str:
+    """Stable, non-secret principal derived from the validated gateway key.
+
+    With authentication disabled, the gateway has one local process principal.
+    The caller must run after `_check_api_key`; the raw Bearer value is never
+    retained on request state or in a session/response record.
+    """
+    import hmac as _hmac
+
+    expected = (os.environ.get("ALICE_API_KEY") or "").strip()
+    if not expected:
+        return "local-loopback"
+    provided = request.headers.get("Authorization", "")
+    token = provided[len("Bearer "):].strip() if provided.startswith("Bearer ") else ""
+    fingerprint = _hmac.new(
+        _PRINCIPAL_FINGERPRINT_KEY, token.encode("utf-8"), "sha256"
+    ).hexdigest()
+    return "key-hmac-sha256:" + fingerprint
+
+
+def _principal_session_id(principal_id: str, session_id: Optional[str]) -> Optional[str]:
+    """Namespace caller-controlled IDs so SessionRegistry keys are principal scoped."""
+    if session_id is None:
+        return None
+    import hashlib as _hashlib
+
+    scoped = _hashlib.sha256(
+        (principal_id + "\0" + str(session_id)).encode("utf-8")
+    ).hexdigest()
+    return "gateway:" + scoped
+
+
+async def _read_bounded_json(request):
+    """Read and decode a JSON request body without unbounded buffering."""
+    from fastapi.responses import JSONResponse
+
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_length = int(content_length)
+        except (TypeError, ValueError):
+            return None, JSONResponse(
+                {"error": {"message": "invalid Content-Length",
+                           "type": "invalid_request_error"}},
+                status_code=400,
+            )
+        if declared_length < 0:
+            return None, JSONResponse(
+                {"error": {"message": "invalid Content-Length",
+                           "type": "invalid_request_error"}},
+                status_code=400,
+            )
+        if declared_length > MAX_GATEWAY_REQUEST_BODY_BYTES:
+            return None, _request_body_too_large_response()
+
+    raw = bytearray()
+    try:
+        async with asyncio.timeout(MAX_GATEWAY_BODY_READ_SECONDS):
+            async for chunk in request.stream():
+                if len(raw) + len(chunk) > MAX_GATEWAY_REQUEST_BODY_BYTES:
+                    return None, _request_body_too_large_response()
+                raw.extend(chunk)
+    except TimeoutError:
+        from fastapi.responses import JSONResponse
+
+        return None, JSONResponse(
+            {"error": {"message": "request body read timed out",
+                       "type": "request_timeout"}},
+            status_code=408,
+        )
+
+    try:
+        return json.loads(raw), None
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+        return None, JSONResponse(
+            {"error": {"message": "invalid JSON",
+                       "type": "invalid_request_error"}},
+            status_code=400,
+        )
+
+
+def _request_body_too_large_response():
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(
+        {"error": {"message": (
+                       f"request body exceeds the {MAX_GATEWAY_REQUEST_BODY_BYTES}-byte limit"
+                   ),
+                   "type": "request_body_too_large"}},
+        status_code=413,
+    )
+
+
+class _GatewayConcurrencyLimitMiddleware:
+    """Fail-fast process-local cap held until the complete ASGI response ends."""
+
+    _LIMITED_POST_PATHS = {
+        "/v1/chat/completions", "/v1/responses", "/chat",
+    }
+
+    def __init__(self, app, limit: int = MAX_CONCURRENT_GATEWAY_REQUESTS):
+        self.app = app
+        self.limit = limit
+        self._active = 0
+        self._lock = threading.Lock()
+
+    async def __call__(self, scope, receive, send):
+        if (scope.get("type") != "http"
+                or scope.get("method") != "POST"
+                or scope.get("path") not in self._LIMITED_POST_PATHS):
+            await self.app(scope, receive, send)
+            return
+
+        with self._lock:
+            if self._active >= self.limit:
+                admitted = False
+            else:
+                self._active += 1
+                admitted = True
+        if not admitted:
+            payload = json.dumps({
+                "error": {
+                    "message": "gateway request capacity is exhausted; retry shortly",
+                    "type": "server_busy",
+                    "code": "server_busy",
+                }
+            }).encode("utf-8")
+            headers = [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode("ascii")),
+                (b"retry-after", b"1"),
+            ]
+            await send({"type": "http.response.start", "status": 503,
+                        "headers": headers})
+            await send({"type": "http.response.body", "body": payload})
+            return
+
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            with self._lock:
+                self._active -= 1
+
+
 class _ResponseEventStream:
     """Единый источник sequence_number и структуры Response.
 
@@ -2189,6 +2623,10 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
     from fastapi.responses import JSONResponse, StreamingResponse
     from starlette.routing import Route
 
+    # Added before the auth middleware below so auth remains the outer layer;
+    # the capacity slot covers the full ASGI response, including streaming.
+    app.add_middleware(_GatewayConcurrencyLimitMiddleware)
+
     @app.middleware("http")
     async def _v1_auth_middleware(request, call_next):
         path = request.url.path
@@ -2196,6 +2634,7 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
             err = _check_api_key(request)
             if err is not None:
                 return err
+            request.state.gateway_principal = _gateway_principal_id(request)
         return await call_next(request)
 
     response_store = ResponseStore()
@@ -2250,28 +2689,113 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
     )
 
     async def _chat_completions(request):
-        try:
-            body = await request.json()
-        except Exception:
+        body, body_error = await _read_bounded_json(request)
+        if body_error is not None:
+            return body_error
+        if not isinstance(body, dict):
             return JSONResponse(
-                {"error": {"message": "invalid JSON", "type": "invalid_request_error"}},
+                {"error": {"message": "request body must be a JSON object",
+                           "type": "invalid_request_error"}},
                 status_code=400,
             )
-        model = body.get("model")
-        messages = body.get("messages") or []
-        stream = bool(body.get("stream"))
-        tools = body.get("tools") or []
-        tool_choice = body.get("tool_choice") or "auto"
-        stream_options = body.get("stream_options") or {}
-        include_usage = False
-        if stream:
-            if not isinstance(stream_options, dict):
+        unsupported_error = _unsupported_request_field_error(
+            body, _UNSUPPORTED_CHAT_REQUEST_FIELDS
+        )
+        if unsupported_error is not None:
+            return JSONResponse(unsupported_error, status_code=400)
+        rf_suffix, rf_err = _validate_response_format(body.get("response_format"))
+        if rf_err is not None:
+            return JSONResponse(rf_err, status_code=400)
+        if "metadata" in body and not isinstance(body["metadata"], dict):
+            return JSONResponse(
+                {"error": {"message": "metadata must be an object",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if isinstance(body.get("metadata"), dict):
+            unsupported_metadata = set(body["metadata"]) - {"session_id"}
+            if unsupported_metadata:
                 return JSONResponse(
-                    {"error": {"message": "stream_options must be an object",
-                               "type": "invalid_request_error"}},
-                    status_code=400,
+                    {"error": {"message": (
+                        "metadata fields are not supported except session_id: "
+                        + ", ".join(sorted(unsupported_metadata))
+                    ), "type": "invalid_request_error"}}, status_code=400,
                 )
-            include_usage = bool(stream_options.get("include_usage", False))
+        if isinstance(body.get("metadata"), dict) \
+                and body["metadata"].get("session_id") is not None \
+                and not isinstance(body["metadata"]["session_id"], str):
+            return JSONResponse(
+                {"error": {"message": "metadata.session_id must be a string or null",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if "stream" in body and not isinstance(body["stream"], bool):
+            return JSONResponse(
+                {"error": {"message": "stream must be a boolean",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if "tools" in body and not isinstance(body["tools"], list):
+            return JSONResponse(
+                {"error": {"message": "tools must be an array",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if "parallel_tool_calls" in body and not isinstance(
+                body["parallel_tool_calls"], bool):
+            return JSONResponse(
+                {"error": {"message": "parallel_tool_calls must be a boolean",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        for _tool_index, _tool in enumerate(body.get("tools", [])):
+            if not isinstance(_tool, dict):
+                return JSONResponse(
+                    {"error": {"message": f"tools[{_tool_index}] must be an object",
+                               "type": "invalid_request_error"}}, status_code=400,
+                )
+            if "function" in _tool and not isinstance(_tool["function"], dict):
+                return JSONResponse(
+                    {"error": {"message": f"tools[{_tool_index}].function must be an object",
+                               "type": "invalid_request_error"}}, status_code=400,
+                )
+            if _tool.get("type") != "function":
+                return JSONResponse(
+                    {"error": {"message": f"tools[{_tool_index}].type must be 'function'",
+                               "type": "invalid_request_error"}}, status_code=400,
+                )
+            _function = _tool.get("function")
+            if not isinstance(_function, dict) or not isinstance(
+                    _function.get("name"), str) or not _function["name"]:
+                return JSONResponse(
+                    {"error": {"message": f"tools[{_tool_index}].function.name must be a non-empty string",
+                               "type": "invalid_request_error"}}, status_code=400,
+                )
+        model = body.get("model")
+        messages = body.get("messages")
+        stream = body.get("stream", False)
+        tools = body.get("tools", [])
+        tool_choice = body["tool_choice"] if "tool_choice" in body else "auto"
+        tool_choice_error = _validate_tool_choice_shape(tool_choice)
+        if tool_choice_error is not None:
+            return JSONResponse(tool_choice_error, status_code=400)
+        if "stream_options" in body and not isinstance(body["stream_options"], dict):
+            return JSONResponse(
+                {"error": {"message": "stream_options must be an object",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        stream_options = body.get("stream_options", {})
+        if "include_obfuscation" in stream_options:
+            return JSONResponse(
+                {"error": {"message": (
+                    "stream_options.include_obfuscation is not supported by the Alice gateway"
+                ), "type": "invalid_request_error"}},
+                status_code=400,
+            )
+        include_usage = False
+        if "include_usage" in stream_options and not isinstance(
+                stream_options["include_usage"], bool):
+            return JSONResponse(
+                {"error": {"message": "stream_options.include_usage must be a boolean",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if stream:
+            include_usage = stream_options.get("include_usage", False)
         elif stream_options:
             return JSONResponse(
                 {"error": {"message": "stream_options only allowed when stream=true",
@@ -2279,38 +2803,37 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 status_code=400,
             )
 
-        # max_tokens / max_completion_tokens: OpenAI-клиенты (включая DSH
-        # adapter) присылают их на каждом запросе. Upstream Alice API лимит
-        # длины НЕ принимает, а обрезать чужой ответ на стороне gateway нельзя:
-        # это ломает tool_calls/JSON. Поэтому: валидируем значение (int>0),
-        # принимаем поле, логируем в debug и не применяем (честно, не молча).
-        for _tok_field in ("max_tokens", "max_completion_tokens"):
-            if _tok_field in body and body[_tok_field] is not None:
-                _tok_val = body[_tok_field]
-                if isinstance(_tok_val, bool) or not isinstance(_tok_val, int) \
-                        or _tok_val <= 0:
-                    return JSONResponse(
-                        {"error": {"message": f"{_tok_field} must be a positive "
-                                              f"integer",
-                                   "type": "invalid_request_error"}},
-                        status_code=400,
-                    )
-                logger.debug(
-                    "%s=%s accepted but not enforced: upstream Alice API does "
-                    "not support max token limits", _tok_field, _tok_val,
-                )
-
         explicit_session_id = (
             request.headers.get("X-Alice-Session-ID")
             or (body.get("metadata") or {}).get("session_id")
         )
-        session_id = explicit_session_id
+        principal_id = getattr(request.state, "gateway_principal", "local-loopback")
+        session_id = _principal_session_id(principal_id, explicit_session_id)
 
         if not model or not messages:
             return JSONResponse(
                 {"error": {"message": "model and messages are required", "type": "invalid_request_error"}},
                 status_code=400,
             )
+
+        # Validate the complete client history before catalog work or session
+        # acquisition. _flatten_messages is also the single source of truth
+        # for the text-only DSH history contract.
+        try:
+            _flatten_messages(messages)
+        except ValueError as e:
+            return JSONResponse(
+                {"error": {"message": str(e), "type": "invalid_request_error"}},
+                status_code=400,
+            )
+
+        # Validate the complete function-tool contract before model catalogue
+        # work or session acquisition. Alice currently supports non-strict
+        # function tools only; strict constrained generation is not implemented.
+        parallel_tool_calls = body.get("parallel_tool_calls")
+        err = _validate_tool_request(tools, tool_choice, parallel_tool_calls)
+        if err is not None:
+            return JSONResponse(err, status_code=400)
 
         state = catalog.get_state(model)
         if state is None:
@@ -2344,22 +2867,8 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 status_code=503,
             )
 
-        _VALID_TOOL_CHOICES = {"auto", "none", "required"}
-        if isinstance(tool_choice, str) and tool_choice not in _VALID_TOOL_CHOICES:
-            return JSONResponse(
-                {"error": {"message": f"tool_choice={tool_choice!r} is not supported; "
-                                       f"use auto, none or required",
-                           "type": "invalid_request_error"}},
-                status_code=400,
-            )
-
-        parallel_tool_calls = body.get("parallel_tool_calls")
         if tool_choice == "none":
             tools = []
-
-        err = _validate_tool_request(tools, tool_choice, parallel_tool_calls)
-        if err is not None:
-            return JSONResponse(err, status_code=400)
 
         # Expert-маршрут: тот же tool_contract.py, что у CLI. Для продолжения
         # tool-loop нужен стабильный Alice-диалог; если клиент не прислал
@@ -2367,7 +2876,9 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
         # Это не даёт разным субагентам делить один Alice-диалог.
         expert_mode = state.agent_id == "expert" and bool(tools)
         if expert_mode and not explicit_session_id:
-            session_id = _expert_conversation_key(None, messages)
+            session_id = _principal_session_id(
+                principal_id, _expert_conversation_key(None, messages)
+            )
 
         # --- ИНИЦИАЛИЗАЦИЯ СЕССИИ (ПЕРЕМЕЩЕНО НАВЕРХ) ---
         try:
@@ -2424,10 +2935,6 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
         except Exception:
             pass
 
-        rf_raw = body.get("response_format")
-        rf_suffix, rf_err = _validate_response_format(rf_raw)
-        if rf_err is not None:
-            return JSONResponse(rf_err, status_code=400)
         if rf_suffix:
             flat_prompt += rf_suffix
 
@@ -2463,7 +2970,9 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
         else:
             prompt = flat_prompt
             if tools:
-                prompt = _inject_tool_instructions(prompt, tools, tool_choice)
+                prompt = _inject_tool_instructions(
+                    prompt, tools, tool_choice, include_schema=True
+                )
 
         # Continuation (role="tool" в истории): директива должна быть
         # ПОСЛЕДНЕЙ, чтобы Алиса не повторяла уже выполненный вызов.
@@ -3016,19 +3525,171 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
         # Формат: input/instructions, output items (message | function_call),
         # общий внутренний сбор через _run_alice_collect.
         from fastapi.responses import JSONResponse, StreamingResponse
-        try:
-            body = await request.json()
-        except Exception:
-            return JSONResponse(
-                {"error": {"message": "invalid JSON", "type": "invalid_request_error"}},
-                status_code=400,
-            )
+        body, body_error = await _read_bounded_json(request)
+        if body_error is not None:
+            return body_error
         if not isinstance(body, dict):
             return JSONResponse(
                 {"error": {"message": "request body must be a JSON object",
                            "type": "invalid_request_error"}},
                 status_code=400,
             )
+        unsupported_error = _unsupported_request_field_error(
+            body, _UNSUPPORTED_RESPONSES_REQUEST_FIELDS
+        )
+        if unsupported_error is not None:
+            return JSONResponse(unsupported_error, status_code=400)
+        text_options = body.get("text")
+        if isinstance(text_options, dict) and "verbosity" in text_options:
+            return JSONResponse(
+                {"error": {"message": "text.verbosity is not supported by the Alice gateway",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if "metadata" in body and not isinstance(body["metadata"], dict):
+            return JSONResponse(
+                {"error": {"message": "metadata must be an object",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if isinstance(body.get("metadata"), dict):
+            unsupported_metadata = set(body["metadata"]) - {"session_id"}
+            if unsupported_metadata:
+                return JSONResponse(
+                    {"error": {"message": (
+                        "metadata fields are not supported except session_id: "
+                        + ", ".join(sorted(unsupported_metadata))
+                    ), "type": "invalid_request_error"}}, status_code=400,
+                )
+        if isinstance(body.get("metadata"), dict) \
+                and body["metadata"].get("session_id") is not None \
+                and not isinstance(body["metadata"]["session_id"], str):
+            return JSONResponse(
+                {"error": {"message": "metadata.session_id must be a string or null",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if "stream" in body and not isinstance(body["stream"], bool):
+            return JSONResponse(
+                {"error": {"message": "stream must be a boolean",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if "store" in body and not isinstance(body["store"], bool):
+            return JSONResponse(
+                {"error": {"message": "store must be a boolean",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if "stream_options" in body:
+            return JSONResponse(
+                {"error": {"message": "stream_options is not supported by the Alice Responses gateway",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if "parallel_tool_calls" in body and not isinstance(
+                body["parallel_tool_calls"], bool):
+            return JSONResponse(
+                {"error": {"message": "parallel_tool_calls must be a boolean",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if "tools" in body and not isinstance(body["tools"], list):
+            return JSONResponse(
+                {"error": {"message": "tools must be an array",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        for _tool_index, _tool in enumerate(body.get("tools", [])):
+            if not isinstance(_tool, dict):
+                return JSONResponse(
+                    {"error": {"message": f"tools[{_tool_index}] must be an object",
+                               "type": "invalid_request_error"}}, status_code=400,
+                )
+            if "function" in _tool and not isinstance(_tool["function"], dict):
+                return JSONResponse(
+                    {"error": {"message": f"tools[{_tool_index}].function must be an object",
+                               "type": "invalid_request_error"}}, status_code=400,
+                )
+            if _tool.get("type") != "function":
+                return JSONResponse(
+                    {"error": {"message": f"tools[{_tool_index}].type must be 'function'",
+                               "type": "invalid_request_error"}}, status_code=400,
+                )
+            _function = _tool.get("function")
+            _function_name = (
+                _function.get("name") if isinstance(_function, dict)
+                else _tool.get("name")
+            )
+            if not isinstance(_function_name, str) or not _function_name:
+                return JSONResponse(
+                    {"error": {"message": f"tools[{_tool_index}].function name must be a non-empty string",
+                               "type": "invalid_request_error"}}, status_code=400,
+                )
+        if body.get("previous_response_id") is not None and not isinstance(
+                body["previous_response_id"], str):
+            return JSONResponse(
+                {"error": {"message": "previous_response_id must be a string",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        if "instructions" in body and body["instructions"] is not None \
+                and not isinstance(body["instructions"], str):
+            return JSONResponse(
+                {"error": {"message": "instructions must be a string or null",
+                           "type": "invalid_request_error"}}, status_code=400,
+            )
+        _early_tool_choice = body["tool_choice"] if "tool_choice" in body else "auto"
+        _tool_choice_error = _validate_tool_choice_shape(_early_tool_choice)
+        if _tool_choice_error is not None:
+            return JSONResponse(_tool_choice_error, status_code=400)
+        try:
+            user_input = _flatten_responses_input(body.get("input"))
+        except ValueError as e:
+            return JSONResponse(
+                {"error": {"message": str(e), "type": "invalid_request_error"}},
+                status_code=400,
+            )
+        # Validate structured-output controls before catalogue or session work.
+        rf_raw, rf_parse_err = _parse_responses_text_format(body)
+        if rf_parse_err is not None:
+            return JSONResponse(rf_parse_err, status_code=400)
+        rf_suffix, rf_err = _validate_response_format(rf_raw)
+        if rf_err is not None:
+            return JSONResponse(rf_err, status_code=400)
+
+        tools = body.get("tools", [])
+        # Responses supports both its direct function-tool shape and the
+        # Chat-style nested shape. Preserve `strict` in either form so an
+        # unsupported strict request can never be silently downgraded.
+        canonical_tools = []
+        for i, tool in enumerate(tools):
+            if "function" in tool:
+                fn = tool["function"]
+                if "strict" in tool:
+                    if "strict" in fn:
+                        return JSONResponse(
+                            {"error": {"message": (
+                                f"tools[{i}] must not define strict both outside and inside function"
+                            ), "type": "invalid_request_error"}},
+                            status_code=400,
+                        )
+                    fn = {**fn, "strict": tool["strict"]}
+            else:
+                fn = {
+                    "name": tool.get("name"),
+                    "description": tool.get("description"),
+                    "parameters": tool.get("parameters"),
+                }
+                if "strict" in tool:
+                    fn["strict"] = tool["strict"]
+            canonical_tools.append({"type": "function", "function": fn})
+
+        tool_choice = _early_tool_choice
+        if isinstance(tool_choice, dict) and tool_choice.get("type") == "function" \
+                and "name" in tool_choice and "function" not in tool_choice:
+            tool_choice = {"type": "function",
+                           "function": {"name": tool_choice["name"]}}
+        err = _validate_tool_request(
+            canonical_tools, tool_choice, body.get("parallel_tool_calls"),
+            responses_api=True,
+        )
+        if err is not None:
+            return JSONResponse(err, status_code=400)
+        if tool_choice == "none":
+            canonical_tools = []
+
         model = body.get("model")
         if not model:
             return JSONResponse(
@@ -3056,19 +3717,12 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                 status_code=503,
             )
 
-        # text.format (Responses) или response_format (Chat-style fallback).
-        rf_raw, rf_parse_err = _parse_responses_text_format(body)
-        if rf_parse_err is not None:
-            return JSONResponse(rf_parse_err, status_code=400)
-        rf_suffix, rf_err = _validate_response_format(rf_raw)
-        if rf_err is not None:
-            return JSONResponse(rf_err, status_code=400)
-
         # previous_response_id: реальное хранилище, не игнор
         prev_id = body.get("previous_response_id")
+        principal_id = getattr(request.state, "gateway_principal", "local-loopback")
         prev_entry = None
         if prev_id:
-            prev_entry = response_store.get(prev_id)
+            prev_entry = response_store.get(prev_id, principal_id)
             if prev_entry is None:
                 return JSONResponse(
                     {"error": {"message": f"previous_response_id {prev_id!r} not found "
@@ -3077,15 +3731,6 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                     status_code=400,
                 )
 
-        try:
-            user_input = _flatten_responses_input(body.get("input"))
-        except ValueError as e:
-            # Это ошибка валидации запроса (input[0].type=... not supported),
-            # а не исключение из внутренностей: текст безопасен и нужен клиенту.
-            return JSONResponse(
-                {"error": {"message": str(e), "type": "invalid_request_error"}},
-                status_code=400,
-            )
         instructions = body.get("instructions") or ""
         if instructions:
             prompt = f"[system] {instructions}\n\n{user_input}"
@@ -3094,47 +3739,10 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
         if rf_suffix:
             prompt += rf_suffix
 
-        tools = body.get("tools") or []
-        # Responses tools могут быть в двух формах:
-        #   {"type": "function", "name": ..., "parameters": ...}
-        #   {"type": "function", "function": {"name": ..., "parameters": ...}}
-        # Приводим к каноничному виду для _validate_tool_request/_inject_tool_instructions.
-        canonical_tools = []
-        for i, t in enumerate(tools):
-            if not isinstance(t, dict):
-                return JSONResponse(
-                    {"error": {"message": f"tools[{i}] is not an object",
-                               "type": "invalid_request_error"}},
-                    status_code=400,
-                )
-            if t.get("type") != "function":
-                return JSONResponse(
-                    {"error": {"message": f"tools[{i}].type must be 'function'",
-                               "type": "invalid_request_error"}},
-                    status_code=400,
-                )
-            if "function" in t:
-                fn = t["function"]
-            else:
-                fn = {"name": t.get("name"), "description": t.get("description"),
-                      "parameters": t.get("parameters")}
-            canonical_tools.append({"type": "function", "function": fn})
-
-        tool_choice = body.get("tool_choice") or "auto"
-        # Responses принимает tool_choice как строку или {type:"function",name}
-        if isinstance(tool_choice, dict) and tool_choice.get("type") == "function" \
-                and "name" in tool_choice and "function" not in tool_choice:
-            tool_choice = {"type": "function",
-                           "function": {"name": tool_choice["name"]}}
-
         if canonical_tools:
-            err = _validate_tool_request(canonical_tools, tool_choice,
-                                          body.get("parallel_tool_calls"))
-            if err is not None:
-                return JSONResponse(err, status_code=400)
-            prompt = _inject_tool_instructions(prompt, canonical_tools, tool_choice)
-        elif tool_choice == "none":
-            canonical_tools = []
+            prompt = _inject_tool_instructions(
+                prompt, canonical_tools, tool_choice, include_schema=True
+            )
 
         # previous_response_id фиксирует dialog_id и session_id предыдущего ответа
         # (по контракту OpenAI Responses continuation).
@@ -3150,7 +3758,8 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
         # Owner check: если у предыдущего response есть session_id, и текущий
         # запрос передаёт ДРУГОЙ session_id — отказ (не даём клиенту B
         # продолжить response клиента A, зная только response_id).
-        if prev_session_id and explicit_sid and explicit_sid != prev_session_id:
+        scoped_explicit_sid = _principal_session_id(principal_id, explicit_sid)
+        if prev_session_id and scoped_explicit_sid and scoped_explicit_sid != prev_session_id:
             return JSONResponse(
                 {"error": {"message": "previous_response_id belongs to a "
                                       "different session; not allowed",
@@ -3160,7 +3769,7 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
         # Если previous_response_id передан и client_sid не указан —
         # восстанавливаем из prev_entry. Это легально: клиент хранит
         # response_id как capability.
-        session_id = explicit_sid or prev_session_id
+        session_id = scoped_explicit_sid or prev_session_id
         try:
             session = await session_registry.acquire(session_id)
         except Exception as e:
@@ -3180,7 +3789,7 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
         response_id = _new_response_id()
         created_at = int(time.time())
         agent_id = catalog.effective_agent_id(model) or state.agent_id
-        stream = bool(body.get("stream"))
+        stream = body.get("stream", False)
         store_response = body.get("store", True)  # OpenAI default: True
 
         if not stream:
@@ -3300,7 +3909,8 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
             if store_response:
                 try:
                     did = getattr(session, "dialog_id", None)
-                    response_store.put(response_id, did or "", model, session.session_id)
+                    response_store.put(response_id, did or "", model,
+                                        session.session_id, principal_id)
                 except Exception:
                     pass
             _resp = JSONResponse({
@@ -3492,7 +4102,8 @@ def attach_openai_routes(app, catalog: ModelCatalog, session_registry) -> None:
                             try:
                                 did = getattr(session, "dialog_id", None)
                                 response_store.put(response_id, did or "",
-                                                   model, session.session_id)
+                                                   model, session.session_id,
+                                                   principal_id)
                             except Exception:
                                 pass
                         e = seq.completed()

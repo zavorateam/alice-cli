@@ -11,8 +11,10 @@ logger = logging.getLogger("alice_parser")
 
 
 def _parse_nsb_card(card: Dict[str, Any]) -> Tuple[str, List[ThinkingStep], List[Dict[str, Any]]]:
+    if not isinstance(card, dict):
+        return "", [], []
     nsb = card.get("neuro_structured_blocks_card")
-    if not nsb:
+    if not isinstance(nsb, dict):
         return "", [], []
     structured = nsb.get("json_structured_data")
     if not structured:
@@ -21,25 +23,41 @@ def _parse_nsb_card(card: Dict[str, Any]) -> Tuple[str, List[ThinkingStep], List
         data = json.loads(structured) if isinstance(structured, str) else structured
     except (json.JSONDecodeError, TypeError):
         return "", [], []
+    if not isinstance(data, dict):
+        return "", [], []
     blocks_data = data.get("BlocksData", [])
     tree_repr = data.get("TreeHierarchyRepresentation", {})
-    if not blocks_data:
+    if not isinstance(blocks_data, list) or not isinstance(tree_repr, dict):
         return "", [], []
-    blocks_map = {b.get("Id"): b for b in blocks_data if b.get("Id")}
+    blocks_map = {
+        b["Id"]: b for b in blocks_data
+        if isinstance(b, dict) and isinstance(b.get("Id"), str) and b["Id"]
+    }
     answer_parts: List[str] = []
     thinking_steps: List[ThinkingStep] = []
 
-    def walk(block_id: str):
+    # Iterative traversal avoids recursion overflow on malformed/cyclic trees.
+    pending = [tree_repr.get("Id")]
+    visited = set()
+    while pending:
+        block_id = pending.pop()
+        if not isinstance(block_id, str) or block_id in visited:
+            continue
+        visited.add(block_id)
         block = blocks_map.get(block_id)
-        if not block:
-            return
+        if block is None:
+            continue
         ct = block.get("ContentType", "")
         if ct == "VerticalComposition":
-            for cid in block.get("CompositionInfo", {}).get("ChildIds", []):
-                walk(cid)
-            return
+            composition = block.get("CompositionInfo", {})
+            child_ids = composition.get("ChildIds", []) if isinstance(composition, dict) else []
+            if isinstance(child_ids, list):
+                pending.extend(reversed(child_ids))
+            continue
         if ct == "ReasoningSummary":
             rs = block.get("ReasoningSummary", {})
+            if not isinstance(rs, dict):
+                continue
             title = rs.get("Title")
             content = rs.get("Content")
             tool_title = rs.get("ToolTitle")
@@ -50,22 +68,22 @@ def _parse_nsb_card(card: Dict[str, Any]) -> Tuple[str, List[ThinkingStep], List
                 thinking_steps.append(ThinkingStep(kind="reasoning_title", title=title))
             elif content:
                 thinking_steps.append(ThinkingStep(kind="reasoning_content", content=content))
-            return
+            continue
         if ct == "Markdown":
             md = block.get("Markdown", {})
+            if not isinstance(md, dict):
+                continue
             text = (md.get("TargetMarkdownText") or "").strip()
             if text:
                 answer_parts.append(text)
-            return
-
-    walk(tree_repr.get("Id", ""))
+            continue
     sources: List[Dict[str, Any]] = []
     src_json = nsb.get("json_source_data")
     if src_json:
         try:
             parsed = json.loads(src_json) if isinstance(src_json, str) else src_json
             if isinstance(parsed, list):
-                sources = parsed
+                sources = [item for item in parsed if isinstance(item, dict)]
         except (json.JSONDecodeError, TypeError):
             pass
     return "\n\n".join(answer_parts), thinking_steps, sources
@@ -158,7 +176,8 @@ def normalize_sources(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for src in sources or []:
         if not isinstance(src, dict):
             continue
-        url = (src.get("FullUrl") or "").strip()
+        raw_url = src.get("FullUrl")
+        url = raw_url.strip() if isinstance(raw_url, str) else ""
         key = url.lower() or json.dumps(src, sort_keys=True, ensure_ascii=False)
         if key in seen:
             continue

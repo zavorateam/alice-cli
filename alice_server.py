@@ -60,6 +60,40 @@ from tools.manager import (
 
 logger = logging.getLogger("alice_server")
 
+class RequestBodyTooLargeError(ValueError):
+    """An HTTP request body exceeded the configured in-memory limit."""
+
+
+class RequestBodyTimeoutError(TimeoutError):
+    """An HTTP request body was not fully received before its read deadline."""
+
+
+async def _read_request_body_limited(
+    request, max_bytes: int, timeout_seconds: float = 30.0,
+) -> bytes:
+    """Read an ASGI request body without buffering more than ``max_bytes``."""
+    raw_length = request.headers.get("content-length")
+    if raw_length is not None:
+        try:
+            declared_length = int(raw_length)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid Content-Length") from exc
+        if declared_length < 0:
+            raise ValueError("invalid Content-Length")
+        if declared_length > max_bytes:
+            raise RequestBodyTooLargeError
+
+    body = bytearray()
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > max_bytes:
+                    raise RequestBodyTooLargeError
+                body.extend(chunk)
+    except TimeoutError as exc:
+        raise RequestBodyTimeoutError from exc
+    return bytes(body)
+
 
 
 
@@ -79,7 +113,11 @@ def create_curl_http_app(manager: Optional[AliceAgentManager]):
     from fastapi import FastAPI, Request
     from fastapi.responses import PlainTextResponse
     from starlette.datastructures import URL
-    from tools.gateway import _check_api_key
+    from tools.gateway import (
+        MAX_GATEWAY_BODY_READ_SECONDS,
+        MAX_GATEWAY_REQUEST_BODY_BYTES,
+        _check_api_key,
+    )
 
     app = FastAPI(title="Alice HTTP API")
 
@@ -124,7 +162,21 @@ def create_curl_http_app(manager: Optional[AliceAgentManager]):
         if err is not None:
             return err
 
-        text = (await request.body()).decode("utf-8").strip()
+        try:
+            raw_body = await _read_request_body_limited(
+                request, MAX_GATEWAY_REQUEST_BODY_BYTES,
+                MAX_GATEWAY_BODY_READ_SECONDS,
+            )
+        except RequestBodyTimeoutError:
+            return PlainTextResponse("Request body read timed out\n", status_code=408)
+        except RequestBodyTooLargeError:
+            return PlainTextResponse("Request body too large\n", status_code=413)
+        except ValueError:
+            return PlainTextResponse("Invalid Content-Length\n", status_code=400)
+        try:
+            text = raw_body.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return PlainTextResponse("Request body must be UTF-8\n", status_code=400)
 
         # Разделяем роли заголовков:
         #   - ALICE_API_KEY задан  -> Authorization: Bearer <key> это gateway-аутентификация,

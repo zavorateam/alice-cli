@@ -7,7 +7,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from tools.gateway import ModelCatalog, attach_openai_routes
+from tools.gateway import ModelCatalog, _principal_session_id, attach_openai_routes
+
+
+def _session_key(session_id):
+    return _principal_session_id("local-loopback", session_id)
 
 
 # ---------------- §8: files.root ----------------
@@ -78,7 +82,7 @@ def test_session_registry_skips_active_on_ttl():
                     json={"model": "alice-base",
                           "messages": [{"role": "user", "content": "x"}]})
     assert r.status_code == 200
-    sess_a = reg._sessions["A"]
+    sess_a = reg._sessions[_session_key("A")]
     # эмулируем активный запрос
     sess_a._active = 1
     time.sleep(0.05)  # TTL истёк
@@ -89,8 +93,8 @@ def test_session_registry_skips_active_on_ttl():
                           "messages": [{"role": "user", "content": "x"}]})
     assert r.status_code == 200, r.text[:300]
     # A всё ещё в registry (был активен)
-    assert "A" in reg._sessions
-    assert "B" in reg._sessions
+    assert _session_key("A") in reg._sessions
+    assert _session_key("B") in reg._sessions
 
 
 def test_session_registry_backpressure_when_all_active():
@@ -103,7 +107,7 @@ def test_session_registry_backpressure_when_all_active():
                     json={"model": "alice-base",
                           "messages": [{"role": "user", "content": "x"}]})
     assert r.status_code == 200
-    sess_a = reg._sessions["A"]
+    sess_a = reg._sessions[_session_key("A")]
     sess_a._active = 1  # занята
 
     # При max=1 и занятой A — B не должна создаться
@@ -133,8 +137,8 @@ def test_session_registry_evicts_when_not_active():
                     json={"model": "alice-base",
                           "messages": [{"role": "user", "content": "x"}]})
     assert r.status_code == 200
-    assert "A" not in reg._sessions
-    assert "B" in reg._sessions
+    assert _session_key("A") not in reg._sessions
+    assert _session_key("B") in reg._sessions
 
 
 # ---------------- §5.3: usage ----------------

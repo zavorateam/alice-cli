@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import re
+import secrets
+import stat
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -22,12 +24,6 @@ from alice_server import AliceAgentManager
 from local_tools import LocalToolRegistry, DownloadAttachmentTool, ToolResult
 from expert_prompt import format_tool_observation
 from tool_contract import READ_ONLY_TOOLS
-
-try:
-    from playwright.async_api import async_playwright
-    PLAYWRIGHT_AVAILABLE = True
-except ImportError:
-    PLAYWRIGHT_AVAILABLE = False
 
 logger = logging.getLogger("expert_bridge")
 
@@ -70,6 +66,14 @@ _S3_PRIVATE_HOST = "file-service-raw-files.s3-private.mds.yandex.net"
 _UA = "Mozilla/5.0 (X11; Linux x86_64; rv:158.0) Gecko/20100101 Firefox/158.0"
 
 
+class DownloadSizeLimitError(ValueError):
+    """Download exceeded the configured byte limit."""
+
+
+class UnsafeDownloadPathError(ValueError):
+    """Download destination is not a safe regular file inside download_dir."""
+
+
 def is_gproxy_url(url: str) -> bool:
     """Строгая проверка: https + точный хост + путь /gproxy.
 
@@ -79,6 +83,7 @@ def is_gproxy_url(url: str) -> bool:
     """
     try:
         parts = urlsplit(url or "")
+        port = parts.port
     except ValueError:
         return False
     host = (parts.hostname or "").lower()
@@ -86,7 +91,8 @@ def is_gproxy_url(url: str) -> bool:
     return (
         parts.scheme.lower() == "https"
         and host == _GPROXY_HOST
-        and path.startswith(_GPROXY_PATH)
+        and port in (None, 443)
+        and (path == _GPROXY_PATH or path.startswith(_GPROXY_PATH + "/"))
     )
 
 
@@ -112,10 +118,11 @@ def _ip_is_public(raw: str) -> bool:
         ip = ipaddress.ip_address(raw)
     except ValueError:
         return False
-    return not (
-        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-        or ip.is_reserved or ip.is_unspecified
-    )
+    # IPv4-mapped IPv6 must inherit the IPv4 address classification. is_global
+    # also excludes shared address space (100.64.0.0/10) and special-use nets.
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global
 
 
 def _resolve_host(host: str):
@@ -123,37 +130,96 @@ def _resolve_host(host: str):
     return socket.getaddrinfo(host, None)
 
 
-def host_is_public(host: str) -> bool:
+def _public_addresses(host: str) -> List[str]:
+    """Resolve once and fail closed unless every returned address is global."""
     host = (host or "").strip().lower().rstrip(".")
     if not host or host == "localhost" or host.endswith(".localhost"):
-        return False
-    # Литеральный IP проверяем без DNS.
+        raise ValueError("private/loopback host is not allowed")
     try:
-        ipaddress.ip_address(host)
+        literal = ipaddress.ip_address(host)
     except ValueError:
-        pass
+        try:
+            infos = _resolve_host(host)
+        except (socket.gaierror, OSError) as exc:
+            raise ValueError("host resolution failed") from exc
+        addresses = set()
+        for info in infos:
+            try:
+                address = info[4][0]
+                ip = ipaddress.ip_address(address)
+            except (IndexError, TypeError, ValueError):
+                raise ValueError("host resolution returned an invalid address")
+            addresses.add(str(ip))
     else:
-        return _ip_is_public(host)
+        addresses = {str(literal)}
+    if not addresses or not all(_ip_is_public(address) for address in addresses):
+        raise ValueError("private/loopback host is not allowed")
+    return sorted(addresses, key=lambda value: (ipaddress.ip_address(value).version, value))
+
+
+class _PinnedResolver(aiohttp.abc.AbstractResolver):
+    """aiohttp resolver serving only the validated addresses for the current hop.
+
+    The request URL retains its DNS hostname, so aiohttp still uses that hostname
+    for TLS SNI and certificate verification. DNS is never repeated by the
+    connector; each redirect replaces the pin after fresh validation.
+    """
+
+    def __init__(self):
+        self._pins: Dict[str, List[str]] = {}
+
+    def pin(self, hostname: str, addresses: List[str]) -> None:
+        self._pins[hostname.rstrip(".").lower()] = list(addresses)
+
+    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET):
+        addresses = self._pins.get(host.rstrip(".").lower())
+        if not addresses:
+            raise OSError("hostname has no validated DNS pin")
+        results = []
+        for address in addresses:
+            ip = ipaddress.ip_address(address)
+            address_family = socket.AF_INET if ip.version == 4 else socket.AF_INET6
+            if family not in (socket.AF_UNSPEC, address_family):
+                continue
+            results.append({
+                "hostname": host,
+                "host": address,
+                "port": port,
+                "family": address_family,
+                "proto": 0,
+                "flags": 0,
+            })
+        if not results:
+            raise OSError("no validated address for requested address family")
+        return results
+
+    async def close(self) -> None:
+        self._pins.clear()
+
+
+def host_is_public(host: str) -> bool:
     try:
-        infos = _resolve_host(host)
-    except (socket.gaierror, OSError):
+        _public_addresses(host)
+    except ValueError:
         return False
-    addrs = {info[4][0] for info in infos if info and info[4]}
-    return bool(addrs) and all(_ip_is_public(a) for a in addrs)
+    return True
 
 
 def validate_download_url(url: str) -> Tuple[bool, str]:
     """Разрешает https на публичный хост; gproxy — особый доверенный случай."""
     try:
         parts = urlsplit(url or "")
+        _port = parts.port
     except ValueError:
         return False, "invalid url"
     if parts.scheme.lower() != "https":
         return False, "only https downloads are allowed"
-    if is_gproxy_url(url):
-        return True, ""
     if not host_is_public(parts.hostname or ""):
         return False, "private/loopback host is not allowed"
+    # Exact gproxy origin/path is trusted to receive Alice credentials. Its DNS
+    # answers are still pinned and must be globally routable; TLS hostname
+    # verification remains enabled. This trusts the public DNS and certificate
+    # control for rpc.alice.yandex.ru, not arbitrary hosts or redirect targets.
     return True, ""
 
 
@@ -168,10 +234,78 @@ def safe_dest_path(download_dir: str, name: str) -> str:
     """Имя файла без выхода за download_dir."""
     base = os.path.realpath(os.path.expanduser(download_dir))
     safe = re.sub(r"[^\w.\-]", "_", name or "file") or "file"
-    dest = os.path.realpath(os.path.join(base, safe))
-    if dest != base and not dest.startswith(base + os.sep):
+    dest = os.path.abspath(os.path.join(base, safe))
+    if os.path.commonpath((base, dest)) != base or dest == base:
         return os.path.join(base, "file")
     return dest
+
+
+def _verified_download_dir(download_dir: str) -> str:
+    """Return the canonical existing directory used for all download writes."""
+    os.makedirs(download_dir, exist_ok=True)
+    base = os.path.realpath(download_dir)
+    if not os.path.isdir(base):
+        raise UnsafeDownloadPathError("download directory is not a directory")
+    return base
+
+
+def _publish_download(download_dir: str, destination: str, writer) -> str:
+    """Write to an exclusive temporary file and atomically publish in the same dir."""
+    base = _verified_download_dir(download_dir)
+    dest = os.path.abspath(destination)
+    if os.path.dirname(dest) != base or os.path.commonpath((base, dest)) != base:
+        raise UnsafeDownloadPathError("download destination escapes download directory")
+    directory_fd = os.open(
+        base, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    destination_name = os.path.basename(dest)
+    temporary_name = None
+    try:
+        try:
+            existing = os.stat(destination_name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            raise UnsafeDownloadPathError("download destination is not a regular file")
+
+        flags = (
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        )
+        for _attempt in range(10):
+            candidate = f".alice-download-{secrets.token_hex(16)}.part"
+            try:
+                fd = os.open(candidate, flags, 0o600, dir_fd=directory_fd)
+                temporary_name = candidate
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError("could not allocate a unique download temp file")
+
+        with os.fdopen(fd, "wb") as stream:
+            writer(stream)
+        try:
+            existing = os.stat(destination_name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            raise UnsafeDownloadPathError("download destination is not a regular file")
+        os.replace(
+            temporary_name, destination_name,
+            src_dir_fd=directory_fd, dst_dir_fd=directory_fd,
+        )
+        temporary_name = None
+        return dest
+    except BaseException:
+        if temporary_name is not None:
+            try:
+                os.unlink(temporary_name, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+        raise
+    finally:
+        os.close(directory_fd)
 
 
 class ExpertBridge:
@@ -387,83 +521,25 @@ class ExpertBridge:
         }
         return ct_map.get(ct.split(";")[0].strip(), "")
 
-    async def _download_via_browser(self, url: str, filename: Optional[str] = None, dialog_id: Optional[str] = None) -> Optional[str]:
-        if not PLAYWRIGHT_AVAILABLE:
-            logger.warning("Playwright не установлен (pip install playwright && playwright install chromium).")
-            return None
-
-        logger.info(f"Запускаю Playwright для скачивания (UI-клик): {url[:80]}...")
-
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context(ignore_https_errors=False)
-
-            pw_cookies = []
-            for k, v in self.manager.creds.cookie_dict.items():
-                if not k or not v:
-                    continue
-                k_clean = re.sub(r'[^\x20-\x7E]', '', str(k)).strip()
-                v_clean = re.sub(r'[^\x20-\x7E]', '', str(v)).strip()
-                if not k_clean or not v_clean:
-                    continue
-                pw_cookies.append({
-                    "name": k_clean,
-                    "value": v_clean,
-                    "url": "https://yandex.ru"
-                })
-
-            try:
-                await context.add_cookies(pw_cookies)
-            except Exception as e:
-                logger.warning(f"Ошибка при массовой установке cookies: {e}.")
-
-            page = await context.new_page()
-            try:
-                chat_url = f"https://alice.yandex.ru/chat/{dialog_id}" if dialog_id else "https://alice.yandex.ru/chat/"
-                await page.goto(chat_url, wait_until="domcontentloaded")
-
-                file_guid = url.split("FileGuid=")[1].split("&")[0]
-                link_selector = f'a[href*="{file_guid}"]'
-
-                await page.wait_for_selector(link_selector, timeout=15000)
-
-                async with page.expect_download(timeout=15000) as download_info:
-                    await page.click(link_selector)
-
-                download = await download_info.value
-                suggested_name = filename or download.suggested_filename
-                safe_name = re.sub(r'[^\w.\-]', '_', suggested_name)
-                final_path = os.path.join(self.download_dir, safe_name)
-
-                await download.save_as(final_path)
-                logger.info(f"✅ Скачано через браузер (UI-клик): {final_path}")
-                return final_path
-            except Exception as e:
-                logger.error(f"❌ Playwright UI-click download failed: {e}")
-                return None
-            finally:
-                await browser.close()
-
     async def _download(self, url: str, filename: Optional[str], dialog_id: Optional[str] = None) -> Optional[str]:
-        allowed, why = validate_download_url(url)
-        if not allowed:
-            logger.warning(f"download blocked: {why} ({url[:120]})")
-            return None
-
-        is_gproxy = is_gproxy_url(url)
-
         name = filename or "file"
         dest = safe_dest_path(self.download_dir, name)
 
         try:
-            async with aiohttp.ClientSession() as session:
+            resolver = _PinnedResolver()
+            connector = aiohttp.TCPConnector(
+                resolver=resolver, use_dns_cache=False, force_close=True,
+            )
+            async with aiohttp.ClientSession(
+                connector=connector, trust_env=False,
+            ) as session:
                 status, data, resp_headers, final_url = await self._fetch_limited(
                     session, url,
                 )
                 if status != 200:
-                    logger.warning(f"download {url[:120]}: HTTP {status}. Пробую Playwright...")
-                    if is_gproxy:
-                        return await self._download_via_browser(url, filename, dialog_id)
+                    logger.warning("download %s: HTTP %s", url[:120], status)
+                    # Fail closed. Chromium has an independent resolver and can
+                    # follow redirects outside this connector's per-hop pins.
                     return None
                 ct = resp_headers.get("Content-Type", "")
                 cd = resp_headers.get("Content-Disposition", "")
@@ -485,16 +561,13 @@ class ExpertBridge:
             if not os.path.splitext(dest)[1]:
                 dest += self._ext_from_ct(ct)
 
-            tmp = dest + ".part"
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.replace(tmp, dest)
+            dest = _publish_download(
+                self.download_dir, dest, lambda stream: stream.write(data),
+            )
             logger.info(f"downloaded → {dest} ({len(data)} B)")
             return dest
         except Exception as e:
-            logger.error(f"download {url[:120]}: {e}")
-            if is_gproxy:
-                return await self._download_via_browser(url, filename, dialog_id)
+            logger.error("download %s: %s", url[:120], e)
             return None
 
     def _headers_for_download(self, url: str):
@@ -508,12 +581,26 @@ class ExpertBridge:
         return headers
 
     async def _fetch_limited(self, session, url: str) -> Tuple[int, bytes, Dict[str, str], str]:
-        """GET с лимитом размера и ревалидацией каждого редиректа."""
+        """GET with per-hop DNS validation and connector-level address pinning."""
+        resolver = getattr(getattr(session, "connector", None), "_resolver", None)
+        if not isinstance(resolver, _PinnedResolver):
+            raise ValueError("download session must use the pinned DNS resolver")
         current = url
         for _hop in range(MAX_DOWNLOAD_REDIRECTS + 1):
-            allowed, why = validate_download_url(current)
-            if not allowed:
-                raise ValueError(f"unsafe redirect: {why} ({current[:120]})")
+            try:
+                parts = urlsplit(current)
+                _port = parts.port
+            except ValueError as exc:
+                raise ValueError("invalid download URL") from exc
+            if parts.scheme.lower() != "https" or not parts.hostname:
+                raise ValueError("only https downloads to a hostname are allowed")
+            try:
+                addresses = _public_addresses(parts.hostname)
+            except ValueError as exc:
+                raise ValueError(f"unsafe redirect: {exc} ({current[:120]})") from exc
+            # Exact gproxy origin is the only credential-bearing destination.
+            # Its DNS is subject to the same public-address pinning as every hop.
+            resolver.pin(parts.hostname, addresses)
             headers = self._headers_for_download(current)
             async with session.get(
                 current, headers=headers, allow_redirects=False,
@@ -525,11 +612,23 @@ class ExpertBridge:
                         raise ValueError("redirect without Location")
                     current = str(yarl.URL(current).join(yarl.URL(location)))
                     continue
+                content_length = resp.headers.get("Content-Length")
+                if content_length:
+                    try:
+                        declared_size = int(content_length)
+                    except ValueError:
+                        declared_size = None
+                    if declared_size is not None and declared_size > MAX_DOWNLOAD_BYTES:
+                        raise DownloadSizeLimitError(
+                            f"file too large (> {MAX_DOWNLOAD_BYTES} B)"
+                        )
                 data = bytearray()
                 async for chunk in resp.content.iter_chunked(65536):
                     data.extend(chunk)
                     if len(data) > MAX_DOWNLOAD_BYTES:
-                        raise ValueError(f"file too large (> {MAX_DOWNLOAD_BYTES} B)")
+                        raise DownloadSizeLimitError(
+                            f"file too large (> {MAX_DOWNLOAD_BYTES} B)"
+                        )
                 return resp.status, bytes(data), dict(resp.headers), current
         raise ValueError("too many redirects")
 

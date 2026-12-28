@@ -6,7 +6,9 @@ import json
 import logging
 import mimetypes
 import os
+import stat
 import sys
+import threading
 import time
 import uuid
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple
@@ -14,6 +16,10 @@ from datetime import datetime
 import aiohttp
 import websockets
 from websockets.exceptions import ConnectionClosed
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl module
+    fcntl = None
 from agents import (
     DEFAULT_AGENT_ID, AgentWidget, AliceAgent, AliceTurnResponse,
     SuggestionAction, ThinkingStep, ensure_agents_registered, registry,
@@ -36,6 +42,8 @@ from tools.constants import (
 from tools.parser import _parse_nsb_card, compute_delta, normalize_sources
 
 logger = logging.getLogger("alice_transport")
+MAX_DEBUG_FRAME_DUMP_BYTES = 10 * 1024 * 1024
+_DEBUG_FRAME_DUMP_LOCK = threading.Lock()
 
 # ── Двусторонняя отладка протокола ────────────────────────────────────────
 # ALICE_DEBUG_TAP=/path/file.jsonl — пишем каждый отправленный/принятый кадр:
@@ -86,6 +94,50 @@ def _tap(direction: str, data: dict) -> None:
         pass
     except Exception:
         logger.debug("debug tap failed", exc_info=True)
+
+
+def _append_raw_debug_frame(path: str, data: dict) -> None:
+    """Append one unredacted frame to a private, size-bounded debug file.
+
+    This opt-in dump can contain conversation content and identifiers. On
+    POSIX, the file is forced to mode 0600 and symlink targets are refused.
+    A file is never extended beyond MAX_DEBUG_FRAME_DUMP_BYTES.
+    """
+    try:
+        payload = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
+        if len(payload) > MAX_DEBUG_FRAME_DUMP_BYTES:
+            return
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            with _DEBUG_FRAME_DUMP_LOCK:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return
+                if os.name == "posix":
+                    os.fchmod(fd, 0o600)
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    current_size = os.fstat(fd).st_size
+                    if current_size > MAX_DEBUG_FRAME_DUMP_BYTES:
+                        return
+                    if current_size + len(payload) > MAX_DEBUG_FRAME_DUMP_BYTES:
+                        return
+                    remaining = memoryview(payload)
+                    while remaining:
+                        written = os.write(fd, remaining)
+                        if written <= 0:
+                            raise OSError("short write while saving raw debug frame")
+                        remaining = remaining[written:]
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    except (OSError, TypeError, ValueError, UnicodeError):
+        # Debug capture must never break normal transport processing.
+        return
 
 
 
@@ -141,6 +193,11 @@ class AliceWsEngine:
         self.session_id: Optional[str] = None
         self.is_connected = False
         self._pending_responses: Dict[str, asyncio.Queue] = {}
+        self._accumulated_turns: Dict[str, AliceTurnResponse] = {}
+        self._accumulated_text: Dict[str, str] = {}
+        # Once a terminal frame is accepted, later frames for the same ref
+        # must not race the consumer's generator cleanup and enter its queue.
+        self._terminal_requests: Set[str] = set()
         self._running_task: Optional[asyncio.Task] = None
         self._active_agents_by_req: Dict[str, AliceAgent] = {}
         self._sync_event = asyncio.Event()
@@ -643,6 +700,7 @@ class AliceWsEngine:
             payload["event"]["payload"]["request"]["attachments"] = attachments
 
         queue: asyncio.Queue = asyncio.Queue()
+        self._terminal_requests.discard(req_id)
         self._pending_responses[req_id] = queue
         self._active_agents_by_req[req_id] = agent
         self.requested_mode_by_req[req_id] = mode
@@ -669,9 +727,20 @@ class AliceWsEngine:
             )
         finally:
             self._pending_responses.pop(req_id, None)
+            self._terminal_requests.discard(req_id)
             self._active_agents_by_req.pop(req_id, None)
             self.requested_mode_by_req.pop(req_id, None)
             self.effective_by_req.pop(req_id, None)
+            self._clear_request_accumulators(req_id)
+
+    def _clear_request_accumulators(self, ref_id: str) -> None:
+        """Drop only the response accumulation owned by one request.
+
+        Safe to call from both the listener and the request generator: cleanup
+        is idempotent and keyed by the protocol correlation id.
+        """
+        self._accumulated_turns.pop(ref_id, None)
+        self._accumulated_text.pop(ref_id, None)
 
     def _handle_vins_response(self, header: Dict[str, Any], payload: Dict[str, Any]) -> None:
         ref_id = header.get("refMessageId") or header.get("ref_message_id")
@@ -682,7 +751,7 @@ class AliceWsEngine:
         # не создаём effective_by_req для мёртвого req_id, иначе утечка state.
         # Live-прогон 2026-10-28 показал: VinsResponse приходит через 4 секунды
         # после DeferredAliceResponse(is_last=true).
-        if ref_id not in self._pending_responses:
+        if ref_id not in self._pending_responses or ref_id in self._terminal_requests:
             logger.debug("VinsResponse[ref=%s] late/unknown — skip", ref_id[-8:])
             return
         requested = self.requested_mode_by_req.get(ref_id)
@@ -709,8 +778,6 @@ class AliceWsEngine:
             self.expert_trial_limit = int(limit) if limit is not None else self.expert_trial_limit
 
     async def _listen_loop(self):
-        accumulated_turns: Dict[str, AliceTurnResponse] = {}
-        accumulated_text: Dict[str, str] = {}
         while self.is_connected:
             try:
                 if not self.ws:
@@ -722,18 +789,23 @@ class AliceWsEngine:
                     continue
 
                 data = json.loads(raw_msg)
+                if not isinstance(data, dict):
+                    logger.debug("Ignoring non-object WS frame")
+                    continue
                 _tap("in", data)
                 # Debug-канал для разбора протокола Expert/Jeeves: пишем сырые
                 # кадры в JSONL, если задан ALICE_DEBUG_FRAMES. По умолчанию off.
                 _dbg_path = os.environ.get("ALICE_DEBUG_FRAMES")
                 if _dbg_path:
-                    try:
-                        with open(_dbg_path, "a", encoding="utf-8") as _f:
-                            _f.write(json.dumps(data, ensure_ascii=False) + "\n")
-                    except OSError:
-                        pass
+                    _append_raw_debug_frame(_dbg_path, data)
                 directive = data.get("directive", {})
+                if not isinstance(directive, dict):
+                    logger.debug("Ignoring WS frame with malformed directive")
+                    continue
                 header = directive.get("header", {})
+                if not isinstance(header, dict):
+                    logger.debug("Ignoring WS frame with malformed header")
+                    continue
                 name = header.get("name")
                 ref_id = header.get("refMessageId") or header.get("ref_message_id")
 
@@ -764,24 +836,49 @@ class AliceWsEngine:
                     await self._upload_pending[ref_id].put(directive.get("payload", {}))
                     continue
 
-                if name in ("ErrorMessage", "Error") and ref_id in self._pending_responses:
-                    err_text = directive.get("payload", {}).get("message", "Ошибка Uniproxy")
+                if (name in ("ErrorMessage", "Error")
+                        and ref_id in self._pending_responses
+                        and ref_id not in self._terminal_requests):
+                    error_payload = directive.get("payload", {})
+                    if not isinstance(error_payload, dict):
+                        error_payload = {}
+                    err_text = error_payload.get("message", "Ошибка Uniproxy")
+                    self._terminal_requests.add(ref_id)
                     turn = AliceTurnResponse(dialog_id="", request_id=ref_id,
                                             is_finished=True, error=err_text)
                     await self._pending_responses[ref_id].put(turn)
+                    self._clear_request_accumulators(ref_id)
                     continue
 
-                if name == "DeferredAliceResponse" and ref_id in self._pending_responses:
+                if (name == "DeferredAliceResponse"
+                        and ref_id in self._pending_responses
+                        and ref_id not in self._terminal_requests):
                     payload = directive.get("payload", {})
+                    if not isinstance(payload, dict):
+                        logger.debug("Ignoring DeferredAliceResponse with malformed payload")
+                        continue
                     json_resp = payload.get("json_response", {})
+                    if not isinstance(json_resp, dict):
+                        logger.debug("Ignoring DeferredAliceResponse with malformed json_response")
+                        continue
                     base_resp = json_resp.get("base_response", {})
+                    if not isinstance(base_resp, dict):
+                        base_resp = {}
                     is_last = json_resp.get("is_last", False)
                     cards = base_resp.get("cards", [])
+                    if not isinstance(cards, list):
+                        logger.debug("Ignoring DeferredAliceResponse with malformed cards")
+                        continue
+                    response_queue = self._pending_responses.get(ref_id)
+                    if response_queue is None:
+                        continue
 
-                    if ref_id not in accumulated_turns:
-                        accumulated_turns[ref_id] = AliceTurnResponse(dialog_id="", request_id=ref_id)
+                    if ref_id not in self._accumulated_turns:
+                        self._accumulated_turns[ref_id] = AliceTurnResponse(
+                            dialog_id="", request_id=ref_id
+                        )
 
-                    turn = accumulated_turns[ref_id]
+                    turn = self._accumulated_turns[ref_id]
                     turn.is_finished = is_last
                     text_blocks: List[str] = []
                     turn.widgets = []
@@ -828,10 +925,17 @@ class AliceWsEngine:
                                 text_blocks.append(pt)
 
                     # Снимок/дельта нормализуются в накопительный текст.
-                    prev_text = accumulated_text.get(ref_id, "")
+                    # Card parsing may await agent code. The request can time
+                    # out or be cancelled during that await; never recreate
+                    # its accumulator after the generator has cleaned it up.
+                    if self._pending_responses.get(ref_id) is not response_queue:
+                        self._clear_request_accumulators(ref_id)
+                        continue
+
+                    prev_text = self._accumulated_text.get(ref_id, "")
                     new_text = "\n\n".join(text_blocks)
                     _delta, accum = compute_delta(prev_text, new_text)
-                    accumulated_text[ref_id] = accum
+                    self._accumulated_text[ref_id] = accum
                     # Финальную накопленную строку trim'аем один раз — сервер может
                     # прислать хвостовой/лидирующий пробел в последнем кадре.
                     turn.text = accum.strip() if is_last else accum
@@ -848,10 +952,14 @@ class AliceWsEngine:
                         is_finished=turn.is_finished,
                         error=turn.error,
                     )
-                    await self._pending_responses[ref_id].put(turn_copy)
                     if is_last:
-                        accumulated_turns.pop(ref_id, None)
-                        accumulated_text.pop(ref_id, None)
+                        self._terminal_requests.add(ref_id)
+                    # Parsing an async agent card can yield control. The caller
+                    # may cancel/timeout and remove the request while parsing.
+                    if self._pending_responses.get(ref_id) is response_queue:
+                        await response_queue.put(turn_copy)
+                    if is_last:
+                        self._clear_request_accumulators(ref_id)
 
             except ConnectionClosed:
                 logger.warning("WS closed, listener exits — supervisor will reconnect")

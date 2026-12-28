@@ -90,6 +90,20 @@ def test_alice_cli_explicit_invalid_token_is_rejected_without_fallback(tmp_path)
     assert "Traceback" not in r.stderr
 
 
+def test_alice_cli_invalid_config_fails_before_authentication(tmp_path):
+    """Локальная ошибка TOML должна обнаруживаться до credential healthcheck."""
+    missing = tmp_path / "missing-alice.toml"
+    r = _run_cli(tmp_path, "--config", str(missing), "--no-tools")
+    out = _ANSI.sub("", r.stdout)
+
+    assert r.returncode == 1
+    assert "файл не найден" in out
+    assert str(missing) in out
+    assert "Авторизация не настроена" not in out
+    assert "Healthcheck" not in out
+    assert "Traceback" not in (r.stdout + r.stderr)
+
+
 @pytest.mark.live
 def test_alice_cli_fake_token_gets_rejected_by_real_healthcheck(tmp_path):
     """Формально валидный (y0_...) но поддельный токен: CLI разбирает creds,

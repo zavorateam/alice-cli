@@ -249,26 +249,19 @@ def test_stream_app_degradation_notice_is_first_content_delta():
     assert "".join(contents).endswith("Еду")
 
 
-def test_max_tokens_fields_accepted_and_validated():
+def test_max_tokens_fields_are_rejected_as_unsupported():
     catalog = ModelCatalog(manager_provider=lambda: None)
     catalog.set_status("alice-base", "available")
     client = _app(catalog, _FakeSession([_turn("ok")]))
 
-    r = client.post("/v1/chat/completions", json={
-        "model": "alice-base",
-        "messages": [{"role": "user", "content": "hi"}],
-        "max_tokens": 64,
-        "max_completion_tokens": 64,
-    })
-    assert r.status_code == 200, r.text[:500]
-
-    for bad in (0, -1, "64", 3.5, True):
+    for field in ("max_tokens", "max_completion_tokens"):
         rb = client.post("/v1/chat/completions", json={
             "model": "alice-base",
             "messages": [{"role": "user", "content": "hi"}],
-            "max_tokens": bad,
+            field: 64,
         })
-        assert rb.status_code == 400, f"bad={bad!r}: {rb.status_code} {rb.text[:200]}"
+        assert rb.status_code == 400, f"field={field}: {rb.status_code} {rb.text[:200]}"
+        assert rb.json()["error"]["type"] == "invalid_request_error"
 
 def test_missing_app_model_routes_to_expert_immediately():
     """App без приложения на аккаунте уходит на Expert, не дожидаясь таймаута.

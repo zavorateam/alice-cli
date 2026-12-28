@@ -58,6 +58,7 @@ class AgentOverride:
             and self.mode is None
             and self.timeout is None
             and self.description is None
+            and self.enabled is None
         )
 
 

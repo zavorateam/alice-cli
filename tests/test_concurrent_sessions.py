@@ -22,8 +22,12 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from tools.gateway import ModelCatalog, attach_openai_routes
+from tools.gateway import ModelCatalog, _principal_session_id, attach_openai_routes
 from tools.manager import SessionRegistry
+
+
+def _session_key(session_id):
+    return _principal_session_id("local-loopback", session_id)
 
 
 class _SharedFakeMgr:
@@ -202,8 +206,8 @@ def test_session_registry_ttl_evicts_idle():
     r2 = _post(client, "S2", "second")
     assert r2.status_code == 200
     assert len(reg) == 1, f"TTL не сработал: {len(reg)} сессий"
-    assert "S1" not in reg._sessions
-    assert "S2" in reg._sessions
+    assert _session_key("S1") not in reg._sessions
+    assert _session_key("S2") in reg._sessions
 
 
 def test_session_registry_max_sessions_evicts_oldest():
@@ -214,8 +218,8 @@ def test_session_registry_max_sessions_evicts_oldest():
         r = _post(client, sid, f"msg-{sid}")
         assert r.status_code == 200
     assert len(reg) == 2, f"MAX_SESSIONS не работает: {len(reg)}"
-    assert "A" not in reg._sessions  # A — самый старый, выкинут
-    assert {"B", "C"}.issubset(reg._sessions)
+    assert _session_key("A") not in reg._sessions  # A — самый старый, выкинут
+    assert {_session_key("B"), _session_key("C")}.issubset(reg._sessions)
 
 
 def test_session_registry_max_sessions_exact_boundary():
@@ -227,7 +231,9 @@ def test_session_registry_max_sessions_exact_boundary():
         r = _post(client, sid, f"msg-{sid}")
         assert r.status_code == 200
     assert len(reg) == 2
-    assert reg._sessions.keys() == {"C", "D"}, f"got {set(reg._sessions)}"
+    assert reg._sessions.keys() == {_session_key("C"), _session_key("D")}, (
+        f"got {set(reg._sessions)}"
+    )
 
 
 def test_session_registry_max_zero_means_unlimited():
@@ -249,7 +255,7 @@ def test_session_registry_reuse_does_not_evict():
     _post(client, "A", "3")   # reuse A, не новый
     _post(client, "A", "4")
     assert len(reg) == 2
-    assert reg._sessions.keys() == {"A", "B"}
+    assert reg._sessions.keys() == {_session_key("A"), _session_key("B")}
 
 
 def test_session_registry_last_used_updated_on_each_call():
@@ -259,4 +265,4 @@ def test_session_registry_last_used_updated_on_each_call():
     _post(client, "S1", "two")
     # last_used для S1 обновился, сессий по-прежнему 1
     assert len(reg) == 1
-    assert "S1" in reg._last_used
+    assert _session_key("S1") in reg._last_used

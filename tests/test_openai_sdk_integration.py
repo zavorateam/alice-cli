@@ -282,6 +282,28 @@ def test_sdk_responses_create_non_stream():
         assert resp.model == "alice-base"
 
 
+def test_sdk_responses_function_call_continuation_items():
+    """The official SDK serializes the documented function-call history pair."""
+    with running_gateway(["continued"]) as (url, session):
+        client = _client(url)
+        response = client.responses.create(
+            model="alice-base",
+            input=[
+                {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "weather?"}]},
+                {"type": "function_call", "call_id": "call_1",
+                 "name": "get_weather", "arguments": '{"city":"Moscow"}'},
+                {"type": "function_call_output", "call_id": "call_1",
+                 "output": '{"temp": 5}'},
+            ],
+        )
+        assert response.status == "completed"
+        prompt = session.prompts[0]
+        assert prompt.index("weather?") < prompt.index(
+            "[assistant_function_call id=call_1 name=get_weather]"
+        ) < prompt.index("[tool_output id=call_1]")
+
+
 def test_sdk_responses_stream():
     with running_gateway(["Streamed response"]) as (url, _):
         client = _client(url)

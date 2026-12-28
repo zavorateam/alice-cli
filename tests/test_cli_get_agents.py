@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any, Dict, List, Tuple
+from types import SimpleNamespace
 
 import pytest
 
 import alice_cli
 from agents import ensure_agents_registered, registry
 from agents.base import AliceAgent
-from agents.errors import AgentDiscoveryError
+from agents.errors import AgentDiscoveryError, AgentNotFoundError
 from agents.registry import AgentRegistry
+from config.loader import ConfigLoader
 from config.model import AgentOverride, ConfigModel
 
 
@@ -306,6 +308,70 @@ def test_default_agent_from_config_is_applied():
         registry.set_default(None)
 
 
+class _FakeInitializeRpc(_FakeRpcForManager):
+    async def list_dialogs(self, limit=5):
+        return 200, [], "OK"
+
+
+class _FakeInitializeWs:
+    def __init__(self):
+        self.connected = False
+        self.subscriptions_updated = False
+
+    async def connect(self):
+        self.connected = True
+
+    async def update_subscriptions(self, *_args, **_kwargs):
+        self.subscriptions_updated = True
+
+
+def _manager_for_initialize(config, monkeypatch):
+    from tools import manager as manager_module
+
+    local_registry = AgentRegistry()
+    monkeypatch.setattr(manager_module, "registry", local_registry)
+    monkeypatch.setattr(manager_module, "ensure_agents_registered", local_registry.auto_discover)
+    manager = manager_module.AliceAgentManager.__new__(manager_module.AliceAgentManager)
+    manager.config = config
+    manager.rpc = _FakeInitializeRpc([])
+    manager.ws = _FakeInitializeWs()
+    manager.active_agent_id = "unselected"
+    manager.active_dialog_id = None
+    manager.dialog_prev_req_ids = {}
+    manager.known_dialogs = set()
+    manager.ephemeral_dialogs = set()
+    return manager, local_registry
+
+
+def test_initialize_rejects_disabled_configured_default_after_overrides(tmp_path, monkeypatch):
+    config_path = tmp_path / "alice.toml"
+    config_path.write_text(
+        'default_agent = "base"\n[agents.base]\nenabled = false\n',
+        encoding="utf-8",
+    )
+    config = ConfigLoader().load(config_path)
+    manager, local_registry = _manager_for_initialize(config, monkeypatch)
+
+    with pytest.raises(AgentNotFoundError):
+        asyncio.run(manager.initialize())
+
+    assert "base" in local_registry.known_ids()
+    with pytest.raises(AgentNotFoundError):
+        local_registry.resolve("base")
+    assert manager.active_agent_id == "unselected"
+    assert manager.ws.connected is False
+
+
+def test_initialize_without_config_keeps_pro_as_default(monkeypatch):
+    manager, local_registry = _manager_for_initialize(None, monkeypatch)
+
+    asyncio.run(manager.initialize())
+
+    assert manager.active_agent_id == "pro"
+    assert local_registry.get_default().id == "pro"
+    assert manager.ws.connected is True
+
+
 def test_get_agents_warns_about_unresolved_mapping(capsys):
     """Ключ mapping'а без найденного агента должен быть виден пользователю.
 
@@ -346,3 +412,42 @@ def test_missing_config_file_exits_with_error(tmp_path, capsys):
     out = _strip_ansi(capsys.readouterr().out)
     assert "файл не найден" in out
     assert str(missing) in out
+
+
+def test_async_main_shuts_down_manager_when_agent_resolution_fails(monkeypatch):
+    """A successful manager initialization is cleaned up on later startup errors."""
+    args = SimpleNamespace(
+        verbose=False, config=None, auth=None, token=None, cookies=None,
+        thinking=False, dialog_id=None, agent="agent-that-does-not-exist",
+        ephemeral=False, yolo=False, no_tools=True, tools_config=None,
+        no_meeseeks=True,
+    )
+    monkeypatch.setattr(alice_cli, "build_arg_parser", lambda: SimpleNamespace(parse_args=lambda: args))
+    monkeypatch.setattr(alice_cli, "_load_alice_config", lambda _path: None)
+    monkeypatch.setattr(alice_cli, "load_credentials_with_cookies", lambda **_kwargs: SimpleNamespace(
+        auth_type="token", cookie_dict={},
+    ))
+
+    async def _verified(_creds):
+        return True, "verified"
+
+    monkeypatch.setattr(alice_cli, "verify_credentials", _verified)
+    state = {"initialized": False, "shutdown": False}
+
+    class _Manager:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def initialize(self, **_kwargs):
+            state["initialized"] = True
+
+        async def shutdown(self):
+            state["shutdown"] = True
+
+    monkeypatch.setattr(alice_cli, "AliceAgentManager", _Manager)
+
+    with pytest.raises(SystemExit) as exc_info:
+        asyncio.run(alice_cli.async_main())
+
+    assert exc_info.value.code == 1
+    assert state == {"initialized": True, "shutdown": True}

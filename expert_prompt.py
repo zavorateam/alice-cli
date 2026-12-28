@@ -17,12 +17,13 @@ _TEMPLATE_PATH = os.path.join(
 )
 
 
-def render_tools_list(tools: Optional[Iterable[Any]]) -> str:
+def render_tools_list(tools: Optional[Iterable[Any]], *,
+                      include_schemas: bool = False) -> str:
     lines: List[str] = []
     for tool in normalize_tools(tools):
         name = tool["name"]
         desc = (tool.get("description") or "").strip().replace("\n", " ")
-        if len(desc) > 160:
+        if not include_schemas and len(desc) > 160:
             desc = desc[:157] + "..."
         if not desc:
             desc = "инструмент вызывающей среды"
@@ -37,10 +38,11 @@ def render_tools_list(tools: Optional[Iterable[Any]]) -> str:
         if not keys:
             keys = [f"{k}?" for k in list(props)[:4]]
         arg_hint = ",".join(keys)
-        if arg_hint:
-            lines.append(f"  • {name}({arg_hint}) — {desc}")
-        else:
-            lines.append(f"  • {name} — {desc}")
+        line = f"  • {name}({arg_hint}) — {desc}" if arg_hint else f"  • {name} — {desc}"
+        if include_schemas:
+            schema_json = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+            line += f"\n    JSON Schema: {schema_json}"
+        lines.append(line)
     return "\n".join(lines) or "  • (нет инструментов — отвечай текстом)"
 
 
@@ -63,7 +65,8 @@ def _example_call(tools: Optional[Iterable[Any]]) -> str:
     return json.dumps({"tool": tool["name"], "args": args}, ensure_ascii=False)
 
 
-def build_expert_contract(tools: Optional[Iterable[Any]]) -> str:
+def build_expert_contract(tools: Optional[Iterable[Any]], *,
+                          include_schemas: bool = False) -> str:
     """Точный пользовательский формат: JSON-вызов + динамический список tools.
 
     Пример вызова подставляется из первого реального инструмента, чтобы
@@ -78,7 +81,9 @@ def build_expert_contract(tools: Optional[Iterable[Any]]) -> str:
     template = template.replace(
         '{"tool": "shell", "args": {"cmd": "uname -a; nproc"}}', example
     )
-    return template.replace("{TOOLS_LIST}", render_tools_list(tools))
+    return template.replace(
+        "{TOOLS_LIST}", render_tools_list(tools, include_schemas=include_schemas)
+    )
 
 
 def format_tool_observation(
