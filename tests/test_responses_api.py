@@ -162,7 +162,9 @@ def test_responses_message_rejects_unmapped_media_content(content_part):
         }],
     })
     assert response.status_code == 400, response.text[:300]
-    assert "content[0]" in response.text
+    assert response.json()["error"]["message"] == (
+        "input contains an unsupported or malformed item"
+    )
     assert session.prompts == []
 
 
@@ -185,7 +187,9 @@ def test_responses_message_rejects_malformed_content(content):
         }],
     })
     assert response.status_code == 400, response.text[:300]
-    assert "content" in response.text
+    assert response.json()["error"]["message"] == (
+        "input contains an unsupported or malformed item"
+    )
     assert session.prompts == []
 
 
@@ -256,7 +260,9 @@ def test_responses_function_call_output_rejects_invalid_contract(item):
         "model": "alice-base", "input": [item],
     })
     assert response.status_code == 400
-    assert "function_call_output" in response.text
+    assert response.json()["error"]["message"] == (
+        "input contains an unsupported or malformed item"
+    )
 
 
 def test_responses_function_call_history_item_preserves_call_id_and_order():
@@ -303,7 +309,9 @@ def test_responses_function_call_requires_sdk_required_fields(item):
         "model": "alice-base", "input": [item],
     })
     assert response.status_code == 400
-    assert "function_call requires" in response.text
+    assert response.json()["error"]["message"] == (
+        "input contains an unsupported or malformed item"
+    )
 
 
 def test_responses_unsupported_input_type():
@@ -313,7 +321,9 @@ def test_responses_unsupported_input_type():
         "input": [{"type": "image", "url": "http://x"}],
     })
     assert r.status_code == 400
-    assert "not supported" in r.text
+    assert r.json()["error"]["message"] == (
+        "input contains an unsupported or malformed item"
+    )
 
 
 # ---------------- validation ----------------
