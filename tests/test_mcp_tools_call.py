@@ -167,6 +167,61 @@ def test_tools_call_bad_auth_param_returns_error():
     assert result["isError"] is True
 
 
+def test_tools_call_auth_verification_does_not_reflect_upstream_body(monkeypatch, caplog):
+    import tools.manager as manager_module
+
+    mcp = _server()
+    monkeypatch.setattr(manager_module, "resolve_auth_source", lambda _source: object())
+
+    async def rejected(_creds):
+        return False, "SECRET_SENTINEL /private/auth/body cookie=secret"
+
+    monkeypatch.setattr(manager_module, "verify_credentials", rejected)
+    mgr, error = await_sync(mcp._get_manager_for_call("provided-auth"))
+
+    assert mgr is None
+    assert "код ошибки" in error
+    assert "SECRET_SENTINEL" not in error
+    assert "/private/auth/body" not in error
+    assert "SECRET_SENTINEL" not in caplog.text
+    assert "cookie=secret" not in caplog.text
+    assert "error_id=" in caplog.text
+
+
+@pytest.mark.parametrize(("tool_name", "arguments"), [
+    ("alice_ask_pro", {"message": "hi", "dialog_id": "dialog-1"}),
+    ("alice_click_action", {"action_text": "run", "dialog_id": "dialog-1"}),
+])
+def test_tools_call_upstream_error_does_not_reflect_error_payload(
+        tool_name, arguments, caplog):
+    from agents.base import AliceTurnResponse
+
+    mcp = _server()
+
+    class _UpstreamError:
+        async def send_message(self, *args, **kwargs):
+            yield AliceTurnResponse(
+                dialog_id="dialog-1", request_id="request-1", text="",
+                is_finished=True,
+                error="SECRET_SENTINEL https://private.example/token?secret=value",
+            )
+
+    async def fake_get_manager(_auth):
+        return _UpstreamError(), None
+
+    mcp._get_manager_for_call = fake_get_manager
+    result = await_sync(mcp.handle_tool_call(tool_name, arguments))
+
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert "код ошибки" in text
+    assert "SECRET_SENTINEL" not in text
+    assert "private.example" not in text
+    assert "SECRET_SENTINEL" not in caplog.text
+    assert "private.example" not in caplog.text
+    assert "error_id=" in caplog.text
+
+
 def test_click_action_without_auth():
     mcp = _server()
     result = await_sync(mcp.handle_tool_call("alice_click_action", {"action_text": "1"}))

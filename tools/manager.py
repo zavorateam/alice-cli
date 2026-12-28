@@ -765,9 +765,11 @@ class AliceMcpServer:
             creds = resolve_auth_source(auth_param)
             if not creds:
                 return None, "Не удалось распарсить переданный auth-параметр"
-            ok, msg = await verify_credentials(creds)
+            ok, _msg = await verify_credentials(creds)
             if not ok:
-                return None, f"Ошибка авторизации: {msg}"
+                error_id = _uuid.uuid4().hex[:12]
+                logger.warning("MCP auth verification failed error_id=%s", error_id)
+                return None, f"Ошибка авторизации; код ошибки {error_id} указан в локальном журнале."
             mgr = AliceAgentManager(creds, verbose=False)
             try:
                 await mgr.initialize()
@@ -934,7 +936,13 @@ class AliceMcpServer:
             if not final_turn:
                 return {"isError": True, "content": [{"type": "text", "text": "Нет ответа"}]}
             if final_turn.error:
-                return {"isError": True, "content": [{"type": "text", "text": f"Ошибка: {final_turn.error}"}]}
+                error_id = _uuid.uuid4().hex[:12]
+                logger.warning("MCP tool %s received Alice upstream error error_id=%s",
+                               tool_name, error_id)
+                return {"isError": True, "content": [{
+                    "type": "text",
+                    "text": f"Ошибка обработки запроса Алисы; код ошибки {error_id} указан в локальном журнале.",
+                }]}
             result_obj = {
                 "dialog_id": final_turn.dialog_id,
                 "text": final_turn.text,
@@ -952,7 +960,13 @@ class AliceMcpServer:
             async for turn in mgr.send_message(action_text, dialog_id=did, is_suggest=True):
                 final_turn = turn
             if not final_turn or final_turn.error:
-                return {"isError": True, "content": [{"type": "text", "text": final_turn.error if final_turn else "Ошибка"}]}
+                error_id = _uuid.uuid4().hex[:12]
+                logger.warning("MCP tool %s received Alice upstream error error_id=%s",
+                               tool_name, error_id)
+                return {"isError": True, "content": [{
+                    "type": "text",
+                    "text": f"Ошибка обработки запроса Алисы; код ошибки {error_id} указан в локальном журнале.",
+                }]}
             result_obj = {
                 "dialog_id": final_turn.dialog_id,
                 "text": final_turn.text,
