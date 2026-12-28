@@ -845,11 +845,13 @@ class AliceMcpServer:
         """
         try:
             return await self._handle_tool_call_impl(tool_name, arguments)
-        except Exception as e:
+        except Exception:
             logger.exception("tools/call %s failed", tool_name)
-            detail = str(e).strip() or type(e).__name__
             return {"isError": True, "content": [
-                {"type": "text", "text": f"[Ошибка]: {type(e).__name__}: {detail}"},
+                {"type": "text", "text": (
+                    "[Ошибка]: не удалось выполнить инструмент; "
+                    "подробности доступны в локальном журнале приложения."
+                )},
             ]}
 
     async def _handle_tool_call_impl(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:

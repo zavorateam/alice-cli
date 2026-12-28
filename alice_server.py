@@ -211,8 +211,8 @@ def create_curl_http_app(manager: Optional[AliceAgentManager]):
                 final_turn = turn
 
             if not final_turn or final_turn.error:
-                err = (final_turn.error if final_turn else "no response")
-                return PlainTextResponse(f"Ошибка: {err}\n", status_code=500)
+                logger.warning("legacy /chat received an upstream error response")
+                return PlainTextResponse("Ошибка обработки запроса\n", status_code=500)
             return PlainTextResponse(final_turn.text + "\n")
         finally:
             if transient_mgr:

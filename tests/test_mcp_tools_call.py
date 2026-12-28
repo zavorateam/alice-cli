@@ -203,7 +203,7 @@ def test_tools_call_exception_is_caught_and_returned_as_iserror():
             return "dialog-boom-1"
 
         async def send_message(self, *a, **kw):
-            raise ConnectionError("connection reset by peer")
+            raise ConnectionError("SECRET_SENTINEL /home/private/token.txt connection reset")
             yield  # pragma: no cover
 
     async def fake_get_manager(*a, **kw):
@@ -214,5 +214,7 @@ def test_tools_call_exception_is_caught_and_returned_as_iserror():
     assert result["isError"] is True
     text = result["content"][0]["text"]
     assert "Ошибка" in text
-    assert "ConnectionError" in text
-    assert "connection reset" in text
+    assert "локальном журнале" in text
+    assert "ConnectionError" not in text
+    assert "SECRET_SENTINEL" not in text
+    assert "/home/private/token.txt" not in text

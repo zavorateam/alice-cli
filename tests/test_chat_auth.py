@@ -157,6 +157,30 @@ def test_chat_no_key_passes_through_to_manager(monkeypatch):
     assert r.text.strip() == "echo:hi"
 
 
+def test_chat_does_not_reflect_upstream_error_text(monkeypatch):
+    from agents.base import AliceTurnResponse
+
+    monkeypatch.delenv("ALICE_API_KEY", raising=False)
+    mgr = _FakeMgr()
+
+    async def upstream_error(text, agent_id="pro", dialog_id=None, **kw):
+        yield AliceTurnResponse(
+            dialog_id="d", request_id="r", text="", is_finished=True,
+            error="SECRET_SENTINEL /internal/path/token.txt",
+        )
+
+    mgr.send_message = upstream_error
+    catalog = ModelCatalog(manager_provider=lambda: mgr)
+    app = create_curl_http_app(mgr)
+    attach_openai_routes(app, catalog, _FakeRegistry())
+    response = TestClient(app).post("/chat", content=b"hi")
+
+    assert response.status_code == 500
+    assert response.text.strip() == "Ошибка обработки запроса"
+    assert "SECRET_SENTINEL" not in response.text
+    assert "/internal/path/token.txt" not in response.text
+
+
 def test_chat_no_key_legacy_authorization_is_alice_creds(monkeypatch):
     """Без ALICE_API_KEY: Authorization: <garbage> → 401, не 500."""
     monkeypatch.delenv("ALICE_API_KEY", raising=False)

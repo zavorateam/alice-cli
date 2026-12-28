@@ -335,6 +335,9 @@ def test_listener_skips_malformed_frames_and_continues():
     asyncio.run(run())
 
 
+@pytest.mark.skipif(__import__("os").name != "posix" or
+                    not hasattr(__import__("os"), "O_NOFOLLOW"),
+                    reason="POSIX O_NOFOLLOW unavailable")
 def test_raw_debug_frame_dump_restricts_permissions_and_caps_size(tmp_path, monkeypatch):
     from tools import transport
 
@@ -359,7 +362,9 @@ def test_raw_debug_frame_dump_restricts_permissions_and_caps_size(tmp_path, monk
     ]
 
 
-@pytest.mark.skipif(not hasattr(__import__("os"), "O_NOFOLLOW"), reason="O_NOFOLLOW unavailable")
+@pytest.mark.skipif(__import__("os").name != "posix" or
+                    not hasattr(__import__("os"), "O_NOFOLLOW"),
+                    reason="POSIX O_NOFOLLOW unavailable")
 def test_raw_debug_frame_dump_refuses_symlink_target(tmp_path):
     from tools import transport
 
@@ -373,20 +378,74 @@ def test_raw_debug_frame_dump_refuses_symlink_target(tmp_path):
     assert target.read_text(encoding="utf-8") == "do not modify"
 
 
+@pytest.mark.skipif(__import__("os").name != "posix" or
+                    not hasattr(__import__("os"), "O_NOFOLLOW"),
+                    reason="POSIX O_NOFOLLOW unavailable")
+def test_raw_debug_frame_dump_refuses_hardlink_target(tmp_path):
+    from tools import transport
+
+    target = tmp_path / "target.raw.jsonl"
+    target.write_text("preserve", encoding="utf-8")
+    target.chmod(0o644)
+    hardlink = tmp_path / "hardlink.raw.jsonl"
+    hardlink.hardlink_to(target)
+
+    transport._append_raw_debug_frame(str(hardlink), {"frame": "must not append"})
+
+    assert target.read_text(encoding="utf-8") == "preserve"
+    assert target.stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.skipif(__import__("os").name != "posix" or
+                    not hasattr(__import__("os"), "O_NOFOLLOW"),
+                    reason="POSIX O_NOFOLLOW unavailable")
 def test_raw_debug_frame_dump_does_not_truncate_preexisting_oversized_file(tmp_path, monkeypatch):
     from tools import transport
 
     dump = tmp_path / "existing.raw.jsonl"
     original = b"existing user data beyond cap"
     dump.write_bytes(original)
+    dump.chmod(0o644)
     monkeypatch.setattr(transport, "MAX_DEBUG_FRAME_DUMP_BYTES", 8)
 
     transport._append_raw_debug_frame(str(dump), {"frame": "new"})
 
     assert dump.read_bytes() == original
+    assert dump.stat().st_mode & 0o777 == 0o600
 
 
-@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX debug-file policy")
+@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX flock unavailable")
+def test_debug_capture_skips_when_another_process_holds_file_lock(tmp_path, monkeypatch):
+    import fcntl
+    import os
+    import time
+
+    from tools import transport
+
+    tap_path = tmp_path / "busy.tap.jsonl"
+    raw_path = tmp_path / "busy.raw.jsonl"
+    tap_fd = os.open(tap_path, os.O_CREAT | os.O_RDWR, 0o600)
+    raw_fd = os.open(raw_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(tap_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(raw_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        started = time.monotonic()
+        monkeypatch.setenv("ALICE_DEBUG_TAP", str(tap_path))
+        transport._tap("in", {"text": "tap"})
+        transport._append_raw_debug_frame(str(raw_path), {"text": "raw"})
+        assert time.monotonic() - started < 0.5
+        assert tap_path.read_bytes() == b""
+        assert raw_path.read_bytes() == b""
+    finally:
+        fcntl.flock(tap_fd, fcntl.LOCK_UN)
+        fcntl.flock(raw_fd, fcntl.LOCK_UN)
+        os.close(tap_fd)
+        os.close(raw_fd)
+
+
+@pytest.mark.skipif(__import__("os").name != "posix" or
+                    not hasattr(__import__("os"), "O_NOFOLLOW"),
+                    reason="POSIX O_NOFOLLOW unavailable")
 def test_debug_tap_restricts_permissions_redacts_known_fields_and_caps_size(
         tmp_path, monkeypatch):
     from tools import transport
@@ -401,6 +460,9 @@ def test_debug_tap_restricts_permissions_redacts_known_fields_and_caps_size(
                                          "payload": {"token": "known-secret",
                                                      "auth_token": "auth-secret",
                                                      "device_uuid": "device-secret",
+                                                     "client_uuid": "client-uuid-secret",
+                                                     "sessionid": "session-id-secret",
+                                                     "sid": "sid-secret",
                                                      "password": "password-secret",
                                                      "text": "private conversation"}}})
     assert dump.stat().st_mode & 0o777 == 0o600
@@ -408,6 +470,9 @@ def test_debug_tap_restricts_permissions_redacts_known_fields_and_caps_size(
     assert "known-secret" not in content
     assert "auth-secret" not in content
     assert "device-secret" not in content
+    assert "client-uuid-secret" not in content
+    assert "session-id-secret" not in content
+    assert "sid-secret" not in content
     assert "password-secret" not in content
     assert "private conversation" in content
     first_size = dump.stat().st_size
@@ -438,7 +503,9 @@ def test_debug_tap_refuses_symlink_and_hardlink_targets(tmp_path, monkeypatch):
     assert target.read_text(encoding="utf-8") == "preserve"
 
 
-@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX debug-file policy")
+@pytest.mark.skipif(__import__("os").name != "posix" or
+                    not hasattr(__import__("os"), "O_NOFOLLOW"),
+                    reason="POSIX O_NOFOLLOW unavailable")
 def test_debug_tap_does_not_truncate_or_extend_preexisting_oversized_file(
         tmp_path, monkeypatch):
     from tools import transport

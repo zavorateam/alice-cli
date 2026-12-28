@@ -50,12 +50,13 @@ _DEBUG_FRAME_DUMP_LOCK = threading.Lock()
 # ALICE_DEBUG_TAP=/path/file.jsonl — opt-in capture отправленных/принятых
 # кадров. Известные секретные поля редактируются, но conversation payload
 # остаётся приватными данными. На POSIX файл создаётся с mode 0600, без symlink
-# и hardlink targets, с блокировкой и пределом 10 MiB. На других ОС отключён.
+# и hardlink targets, с неблокирующими блокировками и пределом 10 MiB. На других ОС отключён.
 _SECRET_KEYS = {
     "authorization", "token", "auth_token", "access_token", "refresh_token",
     "cookie", "cookies", "icookie", "cookie_dict", "device_id", "device_uuid",
-    "uuid", "session_id", "session_key", "session_token", "client_secret",
-    "api_key", "apikey", "password", "passwd", "secret",
+    "client_uuid", "uuid", "session_id", "sessionid", "session_key",
+    "session_token", "sid", "client_secret", "api_key", "apikey",
+    "password", "passwd", "secret",
 }
 
 
@@ -98,12 +99,14 @@ def _tap(direction: str, data: dict) -> None:
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
         flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(path, flags, 0o600)
-        with _DEBUG_FRAME_DUMP_LOCK:
+        if not _DEBUG_FRAME_DUMP_LOCK.acquire(blocking=False):
+            return
+        try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 return
             os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 if len(payload) > MAX_DEBUG_TAP_BYTES:
                     return
@@ -120,6 +123,8 @@ def _tap(direction: str, data: dict) -> None:
                     remaining = remaining[written:]
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            _DEBUG_FRAME_DUMP_LOCK.release()
     except Exception:
         # Diagnostic capture must never affect the live WebSocket transport.
         logger.debug("debug tap could not append a record")
@@ -134,45 +139,55 @@ def _tap(direction: str, data: dict) -> None:
 def _append_raw_debug_frame(path: str, data: dict) -> None:
     """Append one unredacted frame to a private, size-bounded debug file.
 
-    This opt-in dump can contain conversation content and identifiers. On
-    POSIX, the file is forced to mode 0600 and symlink targets are refused.
-    A file is never extended beyond MAX_DEBUG_FRAME_DUMP_BYTES.
+    This opt-in dump can contain conversation content and identifiers. It is
+    disabled unless POSIX permissions, O_NOFOLLOW and flock are available.
+    Hardlinks/symlinks are refused and the file is forced to mode 0600.
+    File/thread locks are non-blocking and size is capped.
     """
+    if os.name != "posix" or fcntl is None or not hasattr(os, "O_NOFOLLOW"):
+        return
+    fd = None
     try:
         payload = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
-        if len(payload) > MAX_DEBUG_FRAME_DUMP_BYTES:
-            return
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+        flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(path, flags, 0o600)
+        if not _DEBUG_FRAME_DUMP_LOCK.acquire(blocking=False):
+            return
         try:
-            with _DEBUG_FRAME_DUMP_LOCK:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                if len(payload) > MAX_DEBUG_FRAME_DUMP_BYTES:
                     return
-                if os.name == "posix":
-                    os.fchmod(fd, 0o600)
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
-                try:
-                    current_size = os.fstat(fd).st_size
-                    if current_size > MAX_DEBUG_FRAME_DUMP_BYTES:
-                        return
-                    if current_size + len(payload) > MAX_DEBUG_FRAME_DUMP_BYTES:
-                        return
-                    remaining = memoryview(payload)
-                    while remaining:
-                        written = os.write(fd, remaining)
-                        if written <= 0:
-                            raise OSError("short write while saving raw debug frame")
-                        remaining = remaining[written:]
-                finally:
-                    if fcntl is not None:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
+                current_size = os.fstat(fd).st_size
+                if current_size > MAX_DEBUG_FRAME_DUMP_BYTES:
+                    return
+                if current_size + len(payload) > MAX_DEBUG_FRAME_DUMP_BYTES:
+                    return
+                remaining = memoryview(payload)
+                while remaining:
+                    written = os.write(fd, remaining)
+                    if written <= 0:
+                        raise OSError("short write while saving raw debug frame")
+                    remaining = remaining[written:]
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
-            os.close(fd)
-    except (OSError, TypeError, ValueError, UnicodeError):
+            _DEBUG_FRAME_DUMP_LOCK.release()
+    except Exception:
         # Debug capture must never break normal transport processing.
+        logger.debug("raw debug frame capture could not append a record")
         return
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 
