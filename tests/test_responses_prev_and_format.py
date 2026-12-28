@@ -230,6 +230,9 @@ def test_responses_contract_fields_fail_before_catalog_or_session():
         {"text": {"format": {"type": "json_schema", "schema": {
             "type": "object",
         }, "description": ["not a string"]}}},
+        {"text": {"format": {"type": "json_schema", "schema": {
+            "type": "SECRET_SENTINEL_INVALID_SCHEMA",
+        }, "strict": True}}},
         {"tools": [{"type": "function", "name": "lookup",
                     "parameters": {"type": "object"}}]},
         {"tools": [{"type": "function", "name": "lookup",
@@ -267,6 +270,12 @@ def test_responses_contract_fields_fail_before_catalog_or_session():
         response = client.post("/v1/responses", json={**base, **extra})
         assert response.status_code == 400, (extra, response.text[:500])
         assert response.json()["error"]["type"] == "invalid_request_error"
+        response_schema = extra.get("text", {}).get("format", {}).get("schema", {})
+        if response_schema.get("type") == "SECRET_SENTINEL_INVALID_SCHEMA":
+            assert response.json()["error"]["message"] == (
+                "response_format.json_schema.schema must be a valid JSON Schema"
+            )
+            assert "SECRET_SENTINEL_INVALID_SCHEMA" not in response.text
     assert catalog_calls == []
     assert registry.calls == 0
 

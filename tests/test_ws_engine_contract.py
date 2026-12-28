@@ -386,6 +386,69 @@ def test_raw_debug_frame_dump_does_not_truncate_preexisting_oversized_file(tmp_p
     assert dump.read_bytes() == original
 
 
+@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX debug-file policy")
+def test_debug_tap_restricts_permissions_redacts_known_fields_and_caps_size(
+        tmp_path, monkeypatch):
+    from tools import transport
+
+    dump = tmp_path / "alice.tap.jsonl"
+    dump.write_text("", encoding="utf-8")
+    dump.chmod(0o644)
+    monkeypatch.setenv("ALICE_DEBUG_TAP", str(dump))
+    monkeypatch.setattr(transport, "MAX_DEBUG_TAP_BYTES", 1024)
+
+    transport._tap("in", {"directive": {"header": {"name": "Test"},
+                                         "payload": {"token": "known-secret",
+                                                     "text": "private conversation"}}})
+    assert dump.stat().st_mode & 0o777 == 0o600
+    content = dump.read_text(encoding="utf-8")
+    assert "known-secret" not in content
+    assert "private conversation" in content
+    first_size = dump.stat().st_size
+    assert 0 < first_size <= 1024
+
+    transport._tap("in", {"directive": {"header": {"name": "Second"},
+                                         "payload": {"text": "x" * 2000}}})
+    assert dump.stat().st_size == first_size
+
+
+@pytest.mark.skipif(__import__("os").name != "posix" or
+                    not hasattr(__import__("os"), "O_NOFOLLOW"),
+                    reason="POSIX O_NOFOLLOW unavailable")
+def test_debug_tap_refuses_symlink_and_hardlink_targets(tmp_path, monkeypatch):
+    from tools import transport
+
+    target = tmp_path / "target.jsonl"
+    target.write_text("preserve", encoding="utf-8")
+    symlink = tmp_path / "symlink.jsonl"
+    symlink.symlink_to(target)
+    hardlink = tmp_path / "hardlink.jsonl"
+    hardlink.hardlink_to(target)
+    monkeypatch.setenv("ALICE_DEBUG_TAP", str(symlink))
+    transport._tap("in", {"text": "must not append"})
+    monkeypatch.setenv("ALICE_DEBUG_TAP", str(hardlink))
+    transport._tap("in", {"text": "must not append"})
+
+    assert target.read_text(encoding="utf-8") == "preserve"
+
+
+@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX debug-file policy")
+def test_debug_tap_does_not_truncate_or_extend_preexisting_oversized_file(
+        tmp_path, monkeypatch):
+    from tools import transport
+
+    dump = tmp_path / "existing.tap.jsonl"
+    original = b"existing user data beyond cap"
+    dump.write_bytes(original)
+    monkeypatch.setattr(transport, "MAX_DEBUG_TAP_BYTES", 8)
+    monkeypatch.setenv("ALICE_DEBUG_TAP", str(dump))
+
+    transport._tap("in", {"text": "new"})
+
+    assert dump.read_bytes() == original
+    assert dump.stat().st_mode & 0o777 == 0o600
+
+
 # ---------- start() idempotency ----------
 
 def test_ws_start_idempotent():

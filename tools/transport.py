@@ -43,12 +43,14 @@ from tools.parser import _parse_nsb_card, compute_delta, normalize_sources
 
 logger = logging.getLogger("alice_transport")
 MAX_DEBUG_FRAME_DUMP_BYTES = 10 * 1024 * 1024
+MAX_DEBUG_TAP_BYTES = 10 * 1024 * 1024
 _DEBUG_FRAME_DUMP_LOCK = threading.Lock()
 
 # ── Двусторонняя отладка протокола ────────────────────────────────────────
-# ALICE_DEBUG_TAP=/path/file.jsonl — пишем каждый отправленный/принятый кадр:
-# направление, имя директивы/события, refId, ключи payload и полный JSON с
-# редактированием секретов (токены, cookies, icookie, device_id).
+# ALICE_DEBUG_TAP=/path/file.jsonl — opt-in capture отправленных/принятых
+# кадров. Известные секретные поля редактируются, но conversation payload
+# остаётся приватными данными. На POSIX файл создаётся с mode 0600, без symlink
+# и hardlink targets, с блокировкой и пределом 10 MiB. На других ОС отключён.
 _SECRET_KEYS = {
     "authorization", "token", "access_token", "refresh_token", "cookie",
     "cookies", "icookie", "cookie_dict", "device_id", "uuid", "session_id",
@@ -70,8 +72,11 @@ def _redact(value, key: str = ""):
 
 def _tap(direction: str, data: dict) -> None:
     path = os.environ.get("ALICE_DEBUG_TAP")
-    if not path:
+    # We fail closed on platforms without POSIX permissions, O_NOFOLLOW and
+    # flock rather than creating a potentially world-readable conversation log.
+    if not path or os.name != "posix" or fcntl is None or not hasattr(os, "O_NOFOLLOW"):
         return
+    fd = None
     try:
         d = data.get("directive", {}) if isinstance(data, dict) else {}
         header = d.get("header", {}) if isinstance(d, dict) else {}
@@ -88,12 +93,41 @@ def _tap(direction: str, data: dict) -> None:
             "payload_keys": sorted(payload.keys()) if isinstance(payload, dict) else [],
             "data": _redact(data),
         }
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+        payload = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+        if len(payload) > MAX_DEBUG_TAP_BYTES:
+            return
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+        flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags, 0o600)
+        with _DEBUG_FRAME_DUMP_LOCK:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                current_size = os.fstat(fd).st_size
+                if current_size > MAX_DEBUG_TAP_BYTES:
+                    return
+                if current_size + len(payload) > MAX_DEBUG_TAP_BYTES:
+                    return
+                remaining = memoryview(payload)
+                while remaining:
+                    written = os.write(fd, remaining)
+                    if written <= 0:
+                        raise OSError("short write while saving debug tap")
+                    remaining = remaining[written:]
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
     except Exception:
-        logger.debug("debug tap failed", exc_info=True)
+        # Diagnostic capture must never affect the live WebSocket transport.
+        logger.debug("debug tap could not append a record")
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _append_raw_debug_frame(path: str, data: dict) -> None:

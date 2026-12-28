@@ -1183,6 +1183,15 @@ def _validate_response_format(rf) -> tuple:
             return "", {"error": {"message": "response_format.json_schema.schema "
                                               "is not JSON-serializable",
                                   "type": "invalid_request_error"}}
+        if _jsonschema_available():
+            try:
+                import jsonschema as _js
+                _js.Draft202012Validator.check_schema(schema)
+            except Exception:
+                return "", {"error": {
+                    "message": "response_format.json_schema.schema must be a valid JSON Schema",
+                    "type": "invalid_request_error",
+                }}
         strict = js.get("strict", False)
         instr = (
             "\n\n[system] Answer ONLY with a single valid JSON object "
