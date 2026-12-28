@@ -314,6 +314,44 @@ Gateway **не является полной реализацией OpenAI API**
 
 Перед интеграцией с OpenAI SDK или сторонним клиентом сверяйте используемые параметры с фактическим подмножеством выше. Неподдерживаемые параметры нужно исключить из запросов клиента.
 
+#### Restricted engineering observer
+
+Для интеграции автономного инженерного цикла существует отдельный endpoint:
+
+- `GET /v1/observer/health` — проверяет, что `ObserverAgent` зарегистрирован и
+  его capability envelope содержит только `TAliceCapability` и
+  `TAliceChatCapability`.
+- `POST /v1/observer/review` — принимает строго ограниченный JSON checkpoint
+  проекта `TN9K-REV1` и возвращает только текстовый review.
+
+Этот endpoint не использует `/v1/chat/completions`, `ExpertBridge`,
+`TJeevesCapability`, локальный MCP/tool registry или переданные клиентом
+`tools`/attachments. Он создаёт отдельный ephemeral observer dialog и
+сериализует review requests. Обычный `alice-expert` и его capabilities не
+изменяются. Повтор того же `request_id` в рамках жизни процесса возвращает
+закэшированный отчёт; неопределённый уже начатый запрос блокирует повторную
+отправку с тем же ID.
+
+Контракт POST содержит ровно семь ключей:
+
+```json
+{
+  "request_id": "a9f0ce94-6bdb-4d66-a2d5-3eb217f5d3d1",
+  "goal_id": "TN9K-REV1",
+  "observed_at": "2026-12-26T12:00:00Z",
+  "snapshot_sha256": "64-lowercase-hex-characters",
+  "watchdog": {},
+  "task_register_summary": "redacted task summary",
+  "peer_challenges": [],
+  "redacted_evidence_summaries": []
+}
+```
+
+Лимит тела — 48 KiB; ограничения на глубину/размер JSON и длину списков
+проверяются до вызова Expert. При заданном `ALICE_API_KEY` действуют обычные
+Bearer-auth middleware и loopback restrictions. Клиент должен сначала проверить
+`/v1/observer/health`; fallback на общий Expert endpoint запрещён.
+
 ## Безопасность и ограничения
 
 - Храните OAuth-токены и cookies вне репозитория. Не публикуйте HAR-файлы, трассы, дампы WebSocket и диагностические логи с пользовательскими данными.

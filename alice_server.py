@@ -268,6 +268,37 @@ async def _build_gateway(manager: Optional[AliceAgentManager]):
     return app, session_registry
 
 
+async def _build_observer_only_gateway(manager: AliceAgentManager):
+    """Build a loopback app exposing only the dedicated observer API routes."""
+    from starlette.routing import Route
+    from tools.gateway import ModelCatalog, attach_openai_routes
+
+    async def _shared_factory():
+        return manager
+
+    app = create_curl_http_app(manager)
+    catalog = ModelCatalog(manager_provider=lambda: manager)
+    session_registry = SessionRegistry(manager_factory=_shared_factory)
+    try:
+        manager.ws.enable_api_mode()
+    except Exception as exc:
+        logger.warning("observer-only enable_api_mode failed: %s", type(exc).__name__)
+    attach_openai_routes(app, catalog, session_registry)
+
+    # Reuse the exact tested observer route implementation, then remove every
+    # general chat/model/API route. Host and Bearer-auth middleware remain.
+    allowed = {"/v1/observer/health", "/v1/observer/review"}
+    app.router.routes = [
+        route for route in app.router.routes
+        if isinstance(route, Route) and getattr(route, "path", None) in allowed
+    ]
+    actual = {getattr(route, "path", None) for route in app.router.routes}
+    if actual != allowed:
+        await session_registry.close()
+        raise RuntimeError("observer-only route filtering did not produce the exact allowlist")
+    return app, session_registry
+
+
 def _validate_http_host(host: str) -> str:
     """Проверить, что bind на host безопасен. Возвращает нормализованный host.
 
@@ -301,6 +332,9 @@ def _make_server(config):
 async def main_async(args):
     is_mcp = not args.http
     with_mcp = bool(getattr(args, "with_mcp", False))
+    observer_only = bool(getattr(args, "observer_only", False))
+    if observer_only and (not args.http or with_mcp):
+        raise RuntimeError("--observer-only requires --http and cannot be combined with --with-mcp")
     allow_interactive = not is_mcp and sys.stdin.isatty()
 
     creds = load_credentials_with_cookies(
@@ -340,6 +374,19 @@ async def main_async(args):
             sys.exit(1)
 
     # Режим: только HTTP gateway.
+    if args.http and observer_only:
+        _host = _validate_http_host(args.host)
+        app, session_registry = await _build_observer_only_gateway(manager)
+        config = _uvicorn_config(app, _host, args.port)
+        server = _make_server(config)
+        try:
+            await server.serve()
+        finally:
+            await session_registry.close()
+            if manager:
+                await manager.shutdown()
+        return
+
     if args.http and not with_mcp:
         _host = _validate_http_host(args.host)
         app, session_registry = await _build_gateway(manager)
@@ -474,6 +521,10 @@ def main():
     parser.add_argument("--token")
     parser.add_argument("--cookies")
     parser.add_argument("--http", action="store_true")
+    parser.add_argument(
+        "--observer-only", action="store_true",
+        help="Expose only /v1/observer/health and /v1/observer/review; requires --http.",
+    )
     parser.add_argument(
         "--with-mcp", action="store_true",
         help=(

@@ -630,6 +630,11 @@ class AliceWsEngine:
                 start = ack.get("file_upload_start") or {}
                 chunk_size = int(start.get("max_chunk_size") or 10 * 1024 * 1024)
                 chunk_size = max(512 * 1024, min(chunk_size, 16 * 1024 * 1024))
+                # Каждый бинарный кадр чанка начинается с 4-байтового
+                # big-endian streamId потока загрузки: сервер uniproxy
+                # связывает бинарный фрагмент с потоком по нему.
+                # Без префикса сервер отвечает «file size mismatch».
+                stream_prefix = int(stream_id).to_bytes(4, "big")
                 async with self._send_lock:
                     if not self.ws:
                         raise ConnectionError("WS закрыт")
@@ -640,7 +645,7 @@ class AliceWsEngine:
                                 break
                             if not self.ws or not self.is_connected:
                                 raise ConnectionError("WS закрыт")
-                            await self.ws.send(chunk)
+                            await self.ws.send(stream_prefix + chunk)
                 await self._send_json({
                     "event": {
                         "header": {"namespace": "File", "name": "Upload",
@@ -756,7 +761,15 @@ class AliceWsEngine:
         }
 
         if attachments:
-            payload["event"]["payload"]["request"]["attachments"] = attachments
+            # ВАЖНО: веб-клиент кладёт вложения в request.event.attached_files
+            # как [{"guid": <file_guid>}], а не в request.attachments.
+            # Только в этой форме агент реально видит картинку (проверено
+            # перехватом настоящего браузера).
+            payload["event"]["payload"]["request"]["event"]["attached_files"] = [
+                {"guid": a.get("file_guid") or a.get("guid")}
+                for a in attachments
+                if a.get("file_guid") or a.get("guid")
+            ]
 
         queue: asyncio.Queue = asyncio.Queue()
         self._terminal_requests.discard(req_id)
